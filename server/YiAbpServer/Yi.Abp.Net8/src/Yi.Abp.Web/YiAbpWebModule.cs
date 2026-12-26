@@ -28,6 +28,7 @@ using Volo.Abp.IO;
 using Volo.Abp.MultiTenancy;
 using Volo.Abp.Swashbuckle;
 using Yi.Abp.Application;
+using Yi.Abp.Domain.Shared.Options;
 using Yi.Abp.SqlsugarCore;
 using Yi.Framework.AspNetCore;
 using Yi.Framework.AspNetCore.Authentication.OAuth;
@@ -84,8 +85,10 @@ namespace Yi.Abp.Web
             var host = context.Services.GetHostingEnvironment();
             var service = context.Services;
 
-            // 注册系统代码页编码（用于解析 Windows 中文环境下 netsh 输出）
+            // 注册系统代码页编码（用于解析 Windows 中文环境下 NSSM 及系统命令行输出）
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+            Configure<ServiceKeeperOptions>(configuration.GetSection(ServiceKeeperOptions.SectionName));
 
             if (host.IsDevelopment())
             {
@@ -121,7 +124,7 @@ namespace Yi.Abp.Web
             Configure<AbpDistributedCacheOptions>(cacheOptions =>
             {
                 cacheOptions.GlobalCacheEntryOptions.SlidingExpiration = null;
-                cacheOptions.KeyPrefix = "Netsh:";
+                cacheOptions.KeyPrefix = "ServiceKeeper:";
             });
 
             Configure<AbpAntiForgeryOptions>(options => { options.AutoValidate = false; });
@@ -131,9 +134,9 @@ namespace Yi.Abp.Web
                 options.SwaggerDoc("default",
                     new OpenApiInfo
                     {
-                        Title = "Netsh PortProxy Manager API",
+                        Title = "ServiceKeeper API",
                         Version = "v1",
-                        Description = "Windows Netsh 端口转发 Web 管理服务"
+                        Description = "ServiceKeeper Windows 服务托管、运行监控与安全升级管理平台"
                     });
             });
 
@@ -175,7 +178,7 @@ namespace Yi.Abp.Web
                         {
                             Db = jobDb,
                             InvisibilityTimeout = TimeSpan.FromHours(1),
-                            Prefix = "Netsh:HangfireJob:"
+                            Prefix = "ServiceKeeper:HangfireJob:"
                         }).WithJobExpirationTimeout(TimeSpan.FromHours(1));
                 }
                 else
@@ -314,6 +317,7 @@ namespace Yi.Abp.Web
             app.UseYiSwagger();
             app.UseApiInfoHandling();
 
+            app.UseDefaultFiles();
             app.UseStaticFiles(new StaticFileOptions
             {
                 ContentTypeProvider = new FileExtensionContentTypeProvider
@@ -324,7 +328,6 @@ namespace Yi.Abp.Web
                     }
                 }
             });
-            app.UseDefaultFiles();
 
             app.UseUnitOfWork();
             app.UseAuthorization();
@@ -346,7 +349,7 @@ namespace Yi.Abp.Web
         {
             var serviceProvider = context.ServiceProvider;
             var appFolders = serviceProvider.GetRequiredService<IAppFolders>();
-            var server = context.GetEnvironment().WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
+            var server = context.GetEnvironment().WebRootPath ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
             appFolders.ImagesFolder = Path.Combine(server, "server", "files", "Common", "Images");
             appFolders.TemplateFolder = Path.Combine(server, "server", "files", "Template");
             appFolders.TempFileDownloadFolder = Path.Combine(server, "server", "files", "Temp", "Downloads");

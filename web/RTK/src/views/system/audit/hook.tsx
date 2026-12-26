@@ -8,7 +8,7 @@ import {
   getOperLoglist,
   exportOperLoglist,
   downloadFile
-} from "@/api/log/operLog";
+} from "@/api/system/operLog";
 import { addDialog } from "@/components/ReDialog/index";
 import Detail from "./detail.vue";
 import { getDefaultTime } from "../utils";

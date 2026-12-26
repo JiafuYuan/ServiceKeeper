@@ -1,0 +1,449 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
+using SqlSugar;
+using Volo.Abp;
+using Volo.Abp.Application.Dtos;
+using Volo.Abp.Application.Services;
+using Volo.Abp.Guids;
+using Volo.Abp.Users;
+using Yi.Abp.Application.Contracts.Dtos.Keeper;
+using Yi.Abp.Application.Contracts.IServices;
+using Yi.Abp.Domain.Entities;
+using Yi.Abp.Domain.Managers;
+using Yi.Abp.Domain.Shared.Consts;
+using Yi.Abp.Domain.Shared.Enums;
+using Yi.Abp.Domain.Shared.Options;
+using Yi.Framework.Rbac.Domain.Authorization;
+using Yi.Framework.SqlSugarCore.Abstractions;
+
+namespace Yi.Abp.Application.Services
+{
+    /// <summary>
+    /// ServiceKeeper Windows 托管服务管理应用服务
+    /// </summary>
+    [Authorize]
+    [Route("api/app/managed-service")]
+    public class ManagedServiceAppService : ApplicationService, IManagedServiceAppService
+    {
+        private static readonly string[] DefaultPreservePatterns =
+        [
+            "appsettings.json",
+            "appsettings.*.json",
+            "logs/**",
+            "data/**"
+        ];
+
+        private readonly ISqlSugarRepository<ManagedServiceEntity, Guid> _repository;
+        private readonly INssmExecutor _nssmExecutor;
+        private readonly IGuidGenerator _guidGenerator;
+        private readonly ICurrentUser _currentUser;
+        private readonly ServiceKeeperOptions _options;
+
+        public ManagedServiceAppService(
+            ISqlSugarRepository<ManagedServiceEntity, Guid> repository,
+            INssmExecutor nssmExecutor,
+            IGuidGenerator guidGenerator,
+            ICurrentUser currentUser,
+            IOptions<ServiceKeeperOptions> options)
+        {
+            _repository = repository;
+            _nssmExecutor = nssmExecutor;
+            _guidGenerator = guidGenerator;
+            _currentUser = currentUser;
+            _options = options.Value;
+        }
+
+        [HttpGet]
+        [Permission(ServiceKeeperPermissions.ServiceList)]
+        public async Task<PagedResultDto<ManagedServiceDto>> GetListAsync([FromQuery] ManagedServiceGetListInput input)
+        {
+            var pageIndex = input.SkipCount <= 0 ? 1 : input.SkipCount;
+            var pageSize = input.MaxResultCount <= 0 ? 20 : Math.Min(input.MaxResultCount, 200);
+
+            RefAsync<int> total = 0;
+            var keyword = input.Keyword?.Trim();
+            var entities = await _repository._DbQueryable
+                .Where(x => !x.IsDeleted)
+                .WhereIF(!string.IsNullOrWhiteSpace(keyword),
+                    x => x.ServiceName.Contains(keyword!) ||
+                         x.DisplayName.Contains(keyword!) ||
+                         (x.Description != null && x.Description.Contains(keyword!)) ||
+                         x.WorkDirectory.Contains(keyword!) ||
+                         x.ExecutablePath.Contains(keyword!))
+                .WhereIF(input.Status.HasValue, x => x.LastKnownStatus == input.Status!.Value)
+                .WhereIF(input.MonitorEnabled.HasValue, x => x.MonitorEnabled == input.MonitorEnabled!.Value)
+                .OrderByDescending(x => x.CreationTime)
+                .ToPageListAsync(pageIndex, pageSize, total);
+
+            var items = entities.Select(MapToDto).ToList();
+            return new PagedResultDto<ManagedServiceDto>(total, items);
+        }
+
+        [HttpGet("{id:guid}")]
+        [Permission(ServiceKeeperPermissions.ServiceList)]
+        public async Task<ManagedServiceDto> GetAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            return MapToDto(entity);
+        }
+
+        [HttpPost]
+        [Permission(ServiceKeeperPermissions.ServiceAdd)]
+        public async Task<ManagedServiceDto> CreateAsync([FromBody] ManagedServiceCreateUpdateInput input)
+        {
+            var serviceName = input.ServiceName.Trim();
+            ValidateInput(input, serviceName);
+
+            var activeExists = await _repository._DbQueryable
+                .Where(x => !x.IsDeleted && x.ServiceName == serviceName)
+                .AnyAsync();
+            if (activeExists)
+            {
+                throw new UserFriendlyException($"服务名 \"{serviceName}\" 已存在，请使用其他服务名。");
+            }
+
+            // 若存在同名软删除历史记录，清理历史墓碑以避免唯一索引冲突
+            await _repository._Db.Deleteable<ManagedServiceEntity>()
+                .Where(x => x.IsDeleted && x.ServiceName == serviceName)
+                .ExecuteCommandAsync();
+
+            var workDir = input.WorkDirectory.Trim();
+            var stdoutPath = ResolveDefaultLogPath(input.StdoutLogPath, workDir, "stdout.log");
+            var stderrPath = ResolveDefaultLogPath(input.StderrLogPath, workDir, "stderr.log");
+            var preserveJson = NormalizePreservePatternsJson(input.PreservePatterns, input.PreservePatternsJson);
+
+            var entity = new ManagedServiceEntity(_guidGenerator.Create())
+            {
+                ServiceName = serviceName,
+                DisplayName = input.DisplayName.Trim(),
+                Description = string.IsNullOrWhiteSpace(input.Description) ? null : input.Description.Trim(),
+                WorkDirectory = workDir,
+                ExecutablePath = input.ExecutablePath.Trim(),
+                Arguments = string.IsNullOrWhiteSpace(input.Arguments) ? null : input.Arguments.Trim(),
+                StdoutLogPath = stdoutPath,
+                StderrLogPath = stderrPath,
+                PreservePatternsJson = preserveJson,
+                StopTimeoutSeconds = input.StopTimeoutSeconds > 0 ? input.StopTimeoutSeconds : _options.DefaultStopTimeoutSeconds,
+                HealthCheckSeconds = input.HealthCheckSeconds > 0 ? input.HealthCheckSeconds : _options.DefaultHealthCheckSeconds,
+                AutoRollbackOnFail = input.AutoRollbackOnFail,
+                MonitorEnabled = input.MonitorEnabled,
+                CurrentVersion = string.IsNullOrWhiteSpace(input.CurrentVersion) ? null : input.CurrentVersion.Trim(),
+                LastKnownStatus = ServiceStatusEnum.NotInstalled,
+                CreationTime = DateTime.Now,
+                CreatorId = _currentUser.Id
+            };
+
+            await _repository.InsertAsync(entity);
+            return MapToDto(entity);
+        }
+
+        [HttpPut("{id:guid}")]
+        [Permission(ServiceKeeperPermissions.ServiceEdit)]
+        public async Task<ManagedServiceDto> UpdateAsync([FromRoute] Guid id, [FromBody] ManagedServiceCreateUpdateInput input)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            var newServiceName = input.ServiceName.Trim();
+            ValidateInput(input, newServiceName);
+
+            var isNameChanged = !string.Equals(entity.ServiceName, newServiceName, StringComparison.OrdinalIgnoreCase);
+            if (isNameChanged)
+            {
+                var isInstalled = entity.LastKnownStatus is not ServiceStatusEnum.Unknown
+                    and not ServiceStatusEnum.NotInstalled;
+                if (isInstalled)
+                {
+                    throw new UserFriendlyException("已安装的服务不允许修改服务名，请先卸载服务后再修改。");
+                }
+
+                var duplicate = await _repository._DbQueryable
+                    .Where(x => !x.IsDeleted && x.Id != id && x.ServiceName == newServiceName)
+                    .AnyAsync();
+                if (duplicate)
+                {
+                    throw new UserFriendlyException($"服务名 \"{newServiceName}\" 已被其他记录占用。");
+                }
+
+                await _repository._Db.Deleteable<ManagedServiceEntity>()
+                    .Where(x => x.IsDeleted && x.ServiceName == newServiceName)
+                    .ExecuteCommandAsync();
+
+                entity.ServiceName = newServiceName;
+            }
+
+            var workDir = input.WorkDirectory.Trim();
+            entity.DisplayName = input.DisplayName.Trim();
+            entity.Description = string.IsNullOrWhiteSpace(input.Description) ? null : input.Description.Trim();
+            entity.WorkDirectory = workDir;
+            entity.ExecutablePath = input.ExecutablePath.Trim();
+            entity.Arguments = string.IsNullOrWhiteSpace(input.Arguments) ? null : input.Arguments.Trim();
+            entity.StdoutLogPath = ResolveDefaultLogPath(input.StdoutLogPath, workDir, "stdout.log");
+            entity.StderrLogPath = ResolveDefaultLogPath(input.StderrLogPath, workDir, "stderr.log");
+            entity.PreservePatternsJson = NormalizePreservePatternsJson(input.PreservePatterns, input.PreservePatternsJson);
+            entity.StopTimeoutSeconds = input.StopTimeoutSeconds > 0 ? input.StopTimeoutSeconds : _options.DefaultStopTimeoutSeconds;
+            entity.HealthCheckSeconds = input.HealthCheckSeconds > 0 ? input.HealthCheckSeconds : _options.DefaultHealthCheckSeconds;
+            entity.AutoRollbackOnFail = input.AutoRollbackOnFail;
+            entity.MonitorEnabled = input.MonitorEnabled;
+            entity.CurrentVersion = string.IsNullOrWhiteSpace(input.CurrentVersion) ? null : input.CurrentVersion.Trim();
+            entity.LastModificationTime = DateTime.Now;
+            entity.LastModifierId = _currentUser.Id;
+
+            await _repository.UpdateAsync(entity);
+            return MapToDto(entity);
+        }
+
+        [HttpDelete("{id:guid}")]
+        [Permission(ServiceKeeperPermissions.ServiceRemove)]
+        public async Task DeleteAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            if (entity.LastKnownStatus is ServiceStatusEnum.Running or ServiceStatusEnum.Starting or ServiceStatusEnum.Stopping)
+            {
+                throw new UserFriendlyException("服务正在运行中，请先停止并卸载后再删除托管记录。");
+            }
+
+            entity.IsDeleted = true;
+            entity.LastModificationTime = DateTime.Now;
+            entity.LastModifierId = _currentUser.Id;
+            await _repository.UpdateAsync(entity);
+        }
+
+        [HttpGet("nssm-info")]
+        [Permission(ServiceKeeperPermissions.ServiceList)]
+        public async Task<NssmInfoDto> GetNssmInfoAsync()
+        {
+            var detect = await _nssmExecutor.DetectNssmAsync();
+            return new NssmInfoDto
+            {
+                IsAvailable = detect.IsAvailable,
+                ResolvedPath = detect.ResolvedPath,
+                Version = detect.Version,
+                Source = detect.Source,
+                Message = detect.Message
+            };
+        }
+
+        [HttpPost("{id:guid}/install")]
+        [Permission(ServiceKeeperPermissions.ServiceControl)]
+        public async Task<ServiceControlResultDto> InstallAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            var cmdResult = await _nssmExecutor.InstallAsync(entity);
+            return await FinalizeControlActionAsync(entity, "Install", cmdResult, updateStartTime: false);
+        }
+
+        [HttpPost("{id:guid}/start")]
+        [Permission(ServiceKeeperPermissions.ServiceControl)]
+        public async Task<ServiceControlResultDto> StartAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            var cmdResult = await _nssmExecutor.StartAsync(entity.ServiceName);
+            return await FinalizeControlActionAsync(entity, "Start", cmdResult, updateStartTime: cmdResult.IsSuccess);
+        }
+
+        [HttpPost("{id:guid}/stop")]
+        [Permission(ServiceKeeperPermissions.ServiceControl)]
+        public async Task<ServiceControlResultDto> StopAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            var cmdResult = await _nssmExecutor.StopAsync(entity.ServiceName);
+            return await FinalizeControlActionAsync(entity, "Stop", cmdResult, updateStartTime: false);
+        }
+
+        [HttpPost("{id:guid}/restart")]
+        [Permission(ServiceKeeperPermissions.ServiceControl)]
+        public async Task<ServiceControlResultDto> RestartAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            var cmdResult = await _nssmExecutor.RestartAsync(entity.ServiceName);
+            return await FinalizeControlActionAsync(entity, "Restart", cmdResult, updateStartTime: cmdResult.IsSuccess);
+        }
+
+        [HttpPost("{id:guid}/uninstall")]
+        [Permission(ServiceKeeperPermissions.ServiceControl)]
+        public async Task<ServiceControlResultDto> UninstallAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            var cmdResult = await _nssmExecutor.RemoveAsync(entity.ServiceName);
+            return await FinalizeControlActionAsync(entity, "Uninstall", cmdResult, updateStartTime: false);
+        }
+
+        [HttpPost("{id:guid}/refresh-status")]
+        [Permission(ServiceKeeperPermissions.ServiceList)]
+        public async Task<ManagedServiceDto> RefreshStatusAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityAsync(id);
+            var statusResult = await _nssmExecutor.GetStatusAsync(entity.ServiceName);
+            entity.LastKnownStatus = statusResult.Status;
+            entity.LastCheckTime = DateTime.Now;
+            await _repository.UpdateAsync(entity);
+            return MapToDto(entity);
+        }
+
+        private async Task<ManagedServiceEntity> GetRequiredEntityAsync(Guid id)
+        {
+            var entity = await _repository.GetFirstAsync(x => x.Id == id && !x.IsDeleted);
+            if (entity == null)
+            {
+                throw new UserFriendlyException("未找到指定的托管服务记录。");
+            }
+
+            return entity;
+        }
+
+        private async Task<ServiceControlResultDto> FinalizeControlActionAsync(
+            ManagedServiceEntity entity,
+            string action,
+            NssmCommandResult cmdResult,
+            bool updateStartTime)
+        {
+            var statusResult = await _nssmExecutor.GetStatusAsync(entity.ServiceName);
+            entity.LastKnownStatus = statusResult.Status;
+            entity.LastCheckTime = DateTime.Now;
+            if (updateStartTime)
+            {
+                entity.LastStartTime = DateTime.Now;
+            }
+
+            await _repository.UpdateAsync(entity);
+
+            var msg = cmdResult.IsSuccess
+                ? $"{action} 执行成功，当前状态：{statusResult.Status}"
+                : (!string.IsNullOrWhiteSpace(cmdResult.ErrorMessage)
+                    ? cmdResult.ErrorMessage
+                    : $"{action} 执行失败（ExitCode={cmdResult.ExitCode}）");
+
+            return new ServiceControlResultDto
+            {
+                ServiceId = entity.Id,
+                ServiceName = entity.ServiceName,
+                Action = action,
+                IsSuccess = cmdResult.IsSuccess,
+                ExitCode = cmdResult.ExitCode,
+                CurrentStatus = statusResult.Status,
+                Message = msg,
+                StandardOutput = cmdResult.StandardOutput,
+                StandardError = cmdResult.StandardError
+            };
+        }
+
+        private static void ValidateInput(ManagedServiceCreateUpdateInput input, string serviceName)
+        {
+            NssmExecutor.ValidateServiceName(serviceName);
+            NssmExecutor.ValidateNoControlChars(input.DisplayName, "展示名称");
+            NssmExecutor.ValidateNoControlChars(input.Description, "服务描述");
+            NssmExecutor.ValidateNoControlChars(input.WorkDirectory, "工作目录");
+            NssmExecutor.ValidateNoControlChars(input.ExecutablePath, "主程序路径");
+            NssmExecutor.ValidateNoControlChars(input.Arguments, "启动参数");
+            NssmExecutor.ValidateNoControlChars(input.StdoutLogPath, "标准输出日志路径");
+            NssmExecutor.ValidateNoControlChars(input.StderrLogPath, "标准错误日志路径");
+
+            if (string.IsNullOrWhiteSpace(input.DisplayName))
+            {
+                throw new UserFriendlyException("展示名称不能为空。");
+            }
+
+            if (string.IsNullOrWhiteSpace(input.WorkDirectory))
+            {
+                throw new UserFriendlyException("工作目录不能为空。");
+            }
+
+            if (string.IsNullOrWhiteSpace(input.ExecutablePath))
+            {
+                throw new UserFriendlyException("主程序路径不能为空。");
+            }
+        }
+
+        private static string ResolveDefaultLogPath(string? configuredPath, string workDirectory, string defaultFileName)
+        {
+            if (!string.IsNullOrWhiteSpace(configuredPath))
+            {
+                return configuredPath.Trim();
+            }
+
+            return Path.Combine(workDirectory.TrimEnd('\\', '/'), "logs", defaultFileName);
+        }
+
+        private static string NormalizePreservePatternsJson(List<string>? patterns, string? patternsJson)
+        {
+            List<string>? parsed = null;
+            if (patterns != null)
+            {
+                parsed = patterns
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => p.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+            else if (!string.IsNullOrWhiteSpace(patternsJson))
+            {
+                try
+                {
+                    parsed = JsonSerializer.Deserialize<List<string>>(patternsJson)?
+                        .Where(p => !string.IsNullOrWhiteSpace(p))
+                        .Select(p => p.Trim())
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                }
+                catch
+                {
+                    throw new UserFriendlyException("保留白名单 PreservePatternsJson 必须为合法的 JSON 字符串数组。");
+                }
+            }
+
+            if (parsed == null)
+            {
+                parsed = DefaultPreservePatterns.ToList();
+            }
+
+            return JsonSerializer.Serialize(parsed);
+        }
+
+        private static List<string> DeserializePreservePatterns(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return DefaultPreservePatterns.ToList();
+            }
+
+            try
+            {
+                return JsonSerializer.Deserialize<List<string>>(json) ?? DefaultPreservePatterns.ToList();
+            }
+            catch
+            {
+                return DefaultPreservePatterns.ToList();
+            }
+        }
+
+        private static ManagedServiceDto MapToDto(ManagedServiceEntity entity)
+        {
+            return new ManagedServiceDto
+            {
+                Id = entity.Id,
+                ServiceName = entity.ServiceName,
+                DisplayName = entity.DisplayName,
+                Description = entity.Description,
+                WorkDirectory = entity.WorkDirectory,
+                ExecutablePath = entity.ExecutablePath,
+                Arguments = entity.Arguments,
+                StdoutLogPath = entity.StdoutLogPath,
+                StderrLogPath = entity.StderrLogPath,
+                PreservePatternsJson = entity.PreservePatternsJson,
+                PreservePatterns = DeserializePreservePatterns(entity.PreservePatternsJson),
+                StopTimeoutSeconds = entity.StopTimeoutSeconds,
+                HealthCheckSeconds = entity.HealthCheckSeconds,
+                AutoRollbackOnFail = entity.AutoRollbackOnFail,
+                MonitorEnabled = entity.MonitorEnabled,
+                CurrentVersion = entity.CurrentVersion,
+                LastKnownStatus = entity.LastKnownStatus,
+                LastPid = entity.LastPid,
+                LastCheckTime = entity.LastCheckTime,
+                LastStartTime = entity.LastStartTime,
+                CreationTime = entity.CreationTime,
+                LastModificationTime = entity.LastModificationTime
+            };
+        }
+    }
+}

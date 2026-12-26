@@ -1,0 +1,563 @@
+<script setup lang="ts">
+import { ref, reactive, onMounted, h, toRaw } from "vue";
+import { ElMessageBox } from "element-plus";
+import { deviceDetection } from "@pureadmin/utils";
+import { message } from "@/utils/message";
+import { addDialog } from "@/components/ReDialog";
+import { PureTableBar } from "@/components/RePureTableBar";
+import { useRenderIcon } from "@/components/ReIcon/src/hooks";
+import type { PaginationProps } from "@pureadmin/table";
+import ServiceForm from "./form.vue";
+import {
+  DEFAULT_PRESERVE_PATTERNS,
+  getManagedServiceList,
+  createManagedService,
+  updateManagedService,
+  deleteManagedService,
+  getNssmInfo,
+  installManagedService,
+  startManagedService,
+  stopManagedService,
+  restartManagedService,
+  uninstallManagedService,
+  refreshManagedServiceStatus,
+  type ManagedServiceItem,
+  type ManagedServiceFormModel,
+  type NssmInfo,
+  type ServiceStatus
+} from "@/api/keeper/service";
+
+import AddFill from "@iconify-icons/ri/add-circle-line";
+import Refresh from "@iconify-icons/ep/refresh";
+
+defineOptions({
+  name: "KeeperServices"
+});
+
+const searchFormRef = ref();
+const formRef = ref();
+const loading = ref(false);
+const nssmLoading = ref(false);
+const nssmInfo = ref<NssmInfo | null>(null);
+const dataList = ref<ManagedServiceItem[]>([]);
+const rowActionLoading = ref<Record<string, boolean>>({});
+
+const queryForm = reactive({
+  keyword: "",
+  status: "" as ServiceStatus | "",
+  monitorEnabled: undefined as boolean | undefined,
+  skipCount: 1,
+  maxResultCount: 15
+});
+
+const pagination = reactive<PaginationProps>({
+  total: 0,
+  pageSize: 15,
+  currentPage: 1,
+  background: true
+});
+
+const statusConfig: Record<
+  ServiceStatus,
+  { label: string; type: "success" | "info" | "warning" | "danger" | "primary" }
+> = {
+  Unknown: { label: "未知", type: "info" },
+  NotInstalled: { label: "未安装", type: "info" },
+  Stopped: { label: "已停止", type: "warning" },
+  Starting: { label: "启动中", type: "primary" },
+  Running: { label: "运行中", type: "success" },
+  Stopping: { label: "停止中", type: "warning" },
+  Paused: { label: "已暂停", type: "warning" },
+  Error: { label: "异常", type: "danger" }
+};
+
+const statusOptions: { label: string; value: ServiceStatus }[] = [
+  { label: "运行中", value: "Running" },
+  { label: "已停止", value: "Stopped" },
+  { label: "未安装", value: "NotInstalled" },
+  { label: "启动中", value: "Starting" },
+  { label: "停止中", value: "Stopping" },
+  { label: "已暂停", value: "Paused" },
+  { label: "异常", value: "Error" },
+  { label: "未知", value: "Unknown" }
+];
+
+const columns: TableColumnList = [
+  { label: "服务名", prop: "serviceName", minWidth: 150, slot: "serviceName" },
+  { label: "展示名", prop: "displayName", minWidth: 150, showOverflowTooltip: true },
+  { label: "状态", prop: "lastKnownStatus", width: 100, slot: "status" },
+  { label: "工作目录", prop: "workDirectory", minWidth: 200, showOverflowTooltip: true },
+  { label: "主程序", prop: "executablePath", minWidth: 170, showOverflowTooltip: true },
+  { label: "当前版本", prop: "currentVersion", width: 110, slot: "currentVersion" },
+  { label: "最后巡检时间", prop: "lastCheckTime", width: 165, slot: "lastCheckTime" },
+  { label: "操作", fixed: "right", width: 340, slot: "operation" }
+];
+
+async function loadNssmInfo() {
+  nssmLoading.value = true;
+  try {
+    const res = await getNssmInfo();
+    nssmInfo.value = res.data;
+  } finally {
+    nssmLoading.value = false;
+  }
+}
+
+async function onSearch() {
+  loading.value = true;
+  try {
+    const params: Record<string, any> = { ...toRaw(queryForm) };
+    if (!params.keyword) delete params.keyword;
+    if (!params.status) delete params.status;
+    if (params.monitorEnabled === undefined || params.monitorEnabled === "") {
+      delete params.monitorEnabled;
+    }
+    const res = await getManagedServiceList(params);
+    dataList.value = res.data.items;
+    pagination.total = res.data.totalCount;
+  } finally {
+    loading.value = false;
+  }
+}
+
+function resetSearch() {
+  searchFormRef.value?.resetFields();
+  queryForm.keyword = "";
+  queryForm.status = "";
+  queryForm.monitorEnabled = undefined;
+  queryForm.skipCount = 1;
+  pagination.currentPage = 1;
+  onSearch();
+}
+
+function handleSizeChange(val: number) {
+  queryForm.maxResultCount = val;
+  pagination.pageSize = val;
+  onSearch();
+}
+
+function handleCurrentChange(val: number) {
+  queryForm.skipCount = val;
+  pagination.currentPage = val;
+  onSearch();
+}
+
+function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceItem) {
+  const isEditInstalled =
+    mode === "编辑" &&
+    row != null &&
+    row.lastKnownStatus !== "Unknown" &&
+    row.lastKnownStatus !== "NotInstalled";
+
+  const formModel: ManagedServiceFormModel = {
+    serviceName: row?.serviceName ?? "",
+    displayName: row?.displayName ?? "",
+    description: row?.description ?? "",
+    workDirectory: row?.workDirectory ?? "",
+    executablePath: row?.executablePath ?? "",
+    arguments: row?.arguments ?? "",
+    stdoutLogPath: row?.stdoutLogPath ?? "",
+    stderrLogPath: row?.stderrLogPath ?? "",
+    preservePatterns: row?.preservePatterns?.length
+      ? [...row.preservePatterns]
+      : [...DEFAULT_PRESERVE_PATTERNS],
+    stopTimeoutSeconds: row?.stopTimeoutSeconds ?? 30,
+    healthCheckSeconds: row?.healthCheckSeconds ?? 15,
+    autoRollbackOnFail: row?.autoRollbackOnFail ?? true,
+    monitorEnabled: row?.monitorEnabled ?? true,
+    currentVersion: row?.currentVersion ?? ""
+  };
+
+  addDialog({
+    title: `${mode}托管服务`,
+    props: {
+      formInline: formModel,
+      disableServiceName: isEditInstalled
+    },
+    width: "700px",
+    draggable: true,
+    fullscreen: deviceDetection(),
+    fullscreenIcon: true,
+    closeOnClickModal: false,
+    contentRenderer: () =>
+      h(ServiceForm, {
+        ref: formRef,
+        formInline: formModel,
+        disableServiceName: isEditInstalled
+      }),
+    beforeSure: (done, { options }) => {
+      const formInstance = formRef.value?.getRef();
+      const curData = options.props.formInline as ManagedServiceFormModel;
+      formInstance?.validate(async (valid: boolean) => {
+        if (!valid) return;
+        if (mode === "新增") {
+          await createManagedService(curData);
+          message(`托管服务「${curData.displayName}」已创建`, {
+            type: "success"
+          });
+        } else if (row) {
+          await updateManagedService(row.id, curData);
+          message(`托管服务「${curData.displayName}」已更新`, {
+            type: "success"
+          });
+        }
+        done();
+        onSearch();
+      });
+    }
+  });
+}
+
+async function runControlAction(
+  row: ManagedServiceItem,
+  actionLabel: string,
+  executor: () => Promise<{ data: { isSuccess: boolean; message: string } }>,
+  confirmMessage?: string,
+  confirmType: "warning" | "error" | "info" = "warning"
+) {
+  if (confirmMessage) {
+    await ElMessageBox.confirm(confirmMessage, `确认${actionLabel}`, {
+      confirmButtonText: `确认${actionLabel}`,
+      cancelButtonText: "取消",
+      type: confirmType
+    });
+  }
+
+  rowActionLoading.value[row.id] = true;
+  try {
+    const res = await executor();
+    message(res.data.message || `${actionLabel}完成`, {
+      type: res.data.isSuccess ? "success" : "error"
+    });
+    await onSearch();
+  } finally {
+    rowActionLoading.value[row.id] = false;
+  }
+}
+
+function handleInstall(row: ManagedServiceItem) {
+  runControlAction(
+    row,
+    "安装服务",
+    () => installManagedService(row.id),
+    `确定将「${row.serviceName}」通过 NSSM 注册为 Windows 服务吗？`,
+    "warning"
+  );
+}
+
+function handleStart(row: ManagedServiceItem) {
+  runControlAction(row, "启动服务", () => startManagedService(row.id));
+}
+
+function handleStop(row: ManagedServiceItem) {
+  runControlAction(
+    row,
+    "停止服务",
+    () => stopManagedService(row.id),
+    `确定停止运行中的服务「${row.serviceName}」吗？`,
+    "warning"
+  );
+}
+
+function handleRestart(row: ManagedServiceItem) {
+  runControlAction(
+    row,
+    "重启服务",
+    () => restartManagedService(row.id),
+    `确定重启服务「${row.serviceName}」吗？`,
+    "warning"
+  );
+}
+
+function handleUninstall(row: ManagedServiceItem) {
+  runControlAction(
+    row,
+    "卸载服务",
+    () => uninstallManagedService(row.id),
+    `高风险操作：确定从 Windows 服务管理器中卸载「${row.serviceName}」吗？此操作不会删除程序目录文件。`,
+    "error"
+  );
+}
+
+async function handleRefreshStatus(row: ManagedServiceItem) {
+  rowActionLoading.value[row.id] = true;
+  try {
+    const res = await refreshManagedServiceStatus(row.id);
+    const label = statusConfig[res.data.lastKnownStatus]?.label ?? res.data.lastKnownStatus;
+    message(`「${row.serviceName}」最新状态：${label}`, { type: "info" });
+    await onSearch();
+  } finally {
+    rowActionLoading.value[row.id] = false;
+  }
+}
+
+async function handleDelete(row: ManagedServiceItem) {
+  await ElMessageBox.confirm(
+    `确定删除托管服务记录「${row.serviceName}」吗？（不会自动卸载 Windows 服务，请先确认已停止并卸载）`,
+    "确认删除",
+    {
+      confirmButtonText: "删除",
+      cancelButtonText: "取消",
+      type: "error"
+    }
+  );
+  rowActionLoading.value[row.id] = true;
+  try {
+    await deleteManagedService(row.id);
+    message(`已删除「${row.serviceName}」`, { type: "success" });
+    await onSearch();
+  } finally {
+    rowActionLoading.value[row.id] = false;
+  }
+}
+
+onMounted(() => {
+  loadNssmInfo();
+  onSearch();
+});
+</script>
+
+<template>
+  <div class="main">
+    <!-- 顶部 NSSM 环境状态提示条 -->
+    <el-alert
+      v-if="nssmInfo"
+      :type="nssmInfo.isAvailable ? 'success' : 'error'"
+      show-icon
+      :closable="false"
+      class="mb-3"
+    >
+      <template #title>
+        <div class="flex flex-wrap items-center justify-between gap-2 w-full">
+          <span>
+            <template v-if="nssmInfo.isAvailable">
+              NSSM 运行环境就绪 · 版本 {{ nssmInfo.version || "unknown" }} · 来源：{{ nssmInfo.source }}
+            </template>
+            <template v-else>
+              未探测到 NSSM 可执行文件，当前无法执行安装 / 启停 / 卸载控制操作
+            </template>
+          </span>
+          <el-button
+            size="small"
+            link
+            type="primary"
+            :loading="nssmLoading"
+            @click="loadNssmInfo"
+          >
+            重新探测
+          </el-button>
+        </div>
+      </template>
+      <div class="text-xs mt-1 break-all">
+        <template v-if="nssmInfo.isAvailable">
+          路径：<code class="font-mono">{{ nssmInfo.resolvedPath }}</code>
+        </template>
+        <template v-else>
+          {{ nssmInfo.message }}
+        </template>
+      </div>
+    </el-alert>
+
+    <!-- 搜索栏 -->
+    <el-form
+      ref="searchFormRef"
+      :inline="true"
+      :model="queryForm"
+      class="search-form bg-bg_color w-[99/100] pl-6 pt-[12px] overflow-auto"
+    >
+      <el-form-item label="关键词" prop="keyword">
+        <el-input
+          v-model="queryForm.keyword"
+          placeholder="服务名 / 展示名 / 目录"
+          clearable
+          class="!w-[220px]"
+          @keyup.enter="onSearch"
+        />
+      </el-form-item>
+      <el-form-item label="服务状态" prop="status">
+        <el-select
+          v-model="queryForm.status"
+          placeholder="全部状态"
+          clearable
+          class="!w-[140px]"
+        >
+          <el-option
+            v-for="item in statusOptions"
+            :key="item.value"
+            :label="item.label"
+            :value="item.value"
+          />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="巡检监控" prop="monitorEnabled">
+        <el-select
+          v-model="queryForm.monitorEnabled"
+          placeholder="全部"
+          clearable
+          class="!w-[110px]"
+        >
+          <el-option label="已开启" :value="true" />
+          <el-option label="已关闭" :value="false" />
+        </el-select>
+      </el-form-item>
+      <el-form-item>
+        <el-button
+          type="primary"
+          :icon="useRenderIcon('ri:search-line')"
+          :loading="loading"
+          @click="onSearch"
+        >
+          搜索
+        </el-button>
+        <el-button :icon="useRenderIcon(Refresh)" @click="resetSearch">
+          重置
+        </el-button>
+      </el-form-item>
+    </el-form>
+
+    <!-- 托管服务表格 -->
+    <PureTableBar title="托管服务列表" :columns="columns" @refresh="onSearch">
+      <template #buttons>
+        <el-button
+          type="primary"
+          :icon="useRenderIcon(AddFill)"
+          @click="openDialog('新增')"
+        >
+          新增托管服务
+        </el-button>
+      </template>
+
+      <template v-slot="{ size, dynamicColumns }">
+        <pure-table
+          row-key="id"
+          adaptive
+          :adaptiveConfig="{ offsetBottom: 108 }"
+          align-whole="left"
+          table-layout="auto"
+          :loading="loading"
+          :size="size"
+          :data="dataList"
+          :columns="dynamicColumns"
+          :pagination="pagination"
+          :paginationSmall="size === 'small'"
+          :header-cell-style="{
+            background: 'var(--el-fill-color-light)',
+            color: 'var(--el-text-color-primary)'
+          }"
+          @page-size-change="handleSizeChange"
+          @page-current-change="handleCurrentChange"
+        >
+          <template #serviceName="{ row }">
+            <div class="font-mono font-medium">{{ row.serviceName }}</div>
+            <div v-if="row.description" class="text-xs text-gray-400 truncate">
+              {{ row.description }}
+            </div>
+          </template>
+
+          <template #status="{ row }">
+            <el-tag
+              :type="statusConfig[row.lastKnownStatus as ServiceStatus]?.type ?? 'info'"
+              size="small"
+            >
+              {{ statusConfig[row.lastKnownStatus as ServiceStatus]?.label ?? row.lastKnownStatus }}
+            </el-tag>
+          </template>
+
+          <template #currentVersion="{ row }">
+            <el-tag v-if="row.currentVersion" size="small" effect="plain">
+              {{ row.currentVersion }}
+            </el-tag>
+            <span v-else class="text-gray-400">-</span>
+          </template>
+
+          <template #lastCheckTime="{ row }">
+            <span class="text-xs text-gray-500">
+              {{ row.lastCheckTime || "尚未巡检" }}
+            </span>
+          </template>
+
+          <template #operation="{ row }">
+            <div class="flex flex-wrap items-center gap-1">
+              <el-button
+                link
+                type="primary"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                :disabled="!nssmInfo?.isAvailable"
+                @click="handleInstall(row)"
+              >
+                安装
+              </el-button>
+              <el-button
+                link
+                type="success"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                :disabled="!nssmInfo?.isAvailable"
+                @click="handleStart(row)"
+              >
+                启动
+              </el-button>
+              <el-button
+                link
+                type="warning"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                :disabled="!nssmInfo?.isAvailable"
+                @click="handleStop(row)"
+              >
+                停止
+              </el-button>
+              <el-button
+                link
+                type="primary"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                :disabled="!nssmInfo?.isAvailable"
+                @click="handleRestart(row)"
+              >
+                重启
+              </el-button>
+              <el-button
+                link
+                type="danger"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                :disabled="!nssmInfo?.isAvailable"
+                @click="handleUninstall(row)"
+              >
+                卸载
+              </el-button>
+              <el-button
+                link
+                type="info"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                @click="handleRefreshStatus(row)"
+              >
+                刷新状态
+              </el-button>
+              <el-button
+                link
+                type="primary"
+                size="small"
+                @click="openDialog('编辑', row)"
+              >
+                编辑
+              </el-button>
+              <el-button
+                link
+                type="danger"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                @click="handleDelete(row)"
+              >
+                删除
+              </el-button>
+            </div>
+          </template>
+        </pure-table>
+      </template>
+    </PureTableBar>
+  </div>
+</template>

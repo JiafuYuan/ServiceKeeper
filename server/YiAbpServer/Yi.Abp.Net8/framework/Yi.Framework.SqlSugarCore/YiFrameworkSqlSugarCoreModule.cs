@@ -49,6 +49,19 @@ namespace Yi.Framework.SqlSugarCore
             var dbConnOptions = new DbConnOptions();
             section.Bind(dbConnOptions);
 
+            if (dbConnOptions.DbType == DbType.Sqlite && !string.IsNullOrWhiteSpace(dbConnOptions.Url))
+            {
+                var normalizedUrl = SqliteConnectionStringHelper.NormalizeAndEnsureDirectory(dbConnOptions.Url);
+                dbConnOptions.Url = normalizedUrl;
+                PostConfigure<DbConnOptions>(options =>
+                {
+                    if (options.DbType == DbType.Sqlite && !string.IsNullOrWhiteSpace(options.Url))
+                    {
+                        options.Url = SqliteConnectionStringHelper.NormalizeAndEnsureDirectory(options.Url);
+                    }
+                });
+            }
+
             // 配置默认连接字符串
             Configure<AbpDbConnectionOptions>(options => 
             { 
@@ -138,7 +151,12 @@ namespace Yi.Framework.SqlSugarCore
             // 初始化数据库
             if (options.EnabledCodeFirst)
             {
-                await InitializeDatabase(serviceProvider);
+                await InitializeDatabase(serviceProvider, options);
+            }
+            else if (options.DbType == DbType.Sqlite)
+            {
+                var db = serviceProvider.GetRequiredService<ISqlSugarDbContext>().SqlSugarClient;
+                SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(db);
             }
 
             // 初始化种子数据
@@ -164,13 +182,19 @@ namespace Yi.Framework.SqlSugarCore
             logger.LogInformation(logMessage);
         }
 
-        private async Task InitializeDatabase(IServiceProvider serviceProvider)
+        private async Task InitializeDatabase(IServiceProvider serviceProvider, DbConnOptions options)
         {
             var moduleContainer = serviceProvider.GetRequiredService<IModuleContainer>();
             var db = serviceProvider.GetRequiredService<ISqlSugarDbContext>().SqlSugarClient;
 
             // 创建数据库
             db.DbMaintenance.CreateDatabase();
+
+            // SQLite 启用 WAL 日志模式与忙等待超时
+            if (options.DbType == DbType.Sqlite)
+            {
+                SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(db);
+            }
 
             // 获取需要创建表的实体类型
             var entityTypes = moduleContainer.Modules
