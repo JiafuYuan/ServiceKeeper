@@ -424,3 +424,28 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# ServiceKeeper project ignores
+# .NET / IDE
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.idea/
+
+# Frontend (web/RTK)
+node_modules/
+web/RTK/dist/
+web/RTK/.vite/
+!web/RTK/.env
+
+# Runtime data, logs, backups & packages
+**/iotHublogs/
+**/logs/
+**/data/*.db
+**/data/*.db-wal
+**/data/*.db-shm
+**/backups/
+**/packages/
+
