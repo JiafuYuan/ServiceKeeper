@@ -206,7 +206,14 @@ namespace Yi.Framework.SqlSugarCore
 
             if (entityTypes.Any())
             {
-                db.CopyNew().CodeFirst.InitTables(entityTypes.ToArray());
+                var codeFirstDb = db.CopyNew();
+                if (options.DbType == DbType.Sqlite)
+                {
+                    SqliteConnectionStringHelper.AttachBusyTimeoutOnOpen(codeFirstDb);
+                    SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(codeFirstDb);
+                }
+
+                codeFirstDb.CodeFirst.InitTables(entityTypes.ToArray());
             }
         }
 

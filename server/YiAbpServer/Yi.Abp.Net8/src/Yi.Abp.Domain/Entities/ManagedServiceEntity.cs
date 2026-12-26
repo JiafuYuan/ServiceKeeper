@@ -11,10 +11,14 @@ namespace Yi.Abp.Domain.Entities
     /// </summary>
     [SugarTable("Sk_ManagedService")]
     [SugarIndex("uk_Sk_ManagedService_ServiceName", nameof(ServiceName), OrderByType.Asc, true)]
+    [SugarIndex("uk_Sk_ManagedService_NormalizedServiceName", nameof(NormalizedServiceName), OrderByType.Asc, true)]
     public class ManagedServiceEntity : AggregateRoot<Guid>, ISoftDelete, IAuditedObject
     {
         public const string DefaultPreservePatternsJson =
             "[\"appsettings.json\",\"appsettings.*.json\",\"logs/**\",\"data/**\"]";
+
+        private string _serviceName = string.Empty;
+        private string _normalizedServiceName = string.Empty;
 
         public ManagedServiceEntity()
         {
@@ -28,10 +32,50 @@ namespace Yi.Abp.Domain.Entities
         public override Guid Id { get; protected set; }
 
         /// <summary>
-        /// Windows 服务名（唯一，格式 ^[A-Za-z0-9_.-]{2,64}$）
+        /// Windows 服务名（唯一，格式 ^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$ 且不含 ..）
         /// </summary>
         [SugarColumn(Length = 64)]
-        public string ServiceName { get; set; } = string.Empty;
+        public string ServiceName
+        {
+            get => _serviceName;
+            set
+            {
+                _serviceName = value ?? string.Empty;
+                _normalizedServiceName = NormalizeServiceName(_serviceName);
+            }
+        }
+
+        /// <summary>
+        /// 规范化服务名（大写），用于在数据库层强制大小写不敏感唯一约束（对齐 Windows SCM）
+        /// </summary>
+        [SugarColumn(Length = 64, DefaultValue = "")]
+        public string NormalizedServiceName
+        {
+            get => !string.IsNullOrEmpty(_normalizedServiceName)
+                ? _normalizedServiceName
+                : NormalizeServiceName(_serviceName);
+            set
+            {
+                var normalized = NormalizeServiceName(value);
+                if (!string.IsNullOrEmpty(normalized))
+                {
+                    _normalizedServiceName = normalized;
+                }
+                else if (!string.IsNullOrEmpty(_serviceName))
+                {
+                    _normalizedServiceName = NormalizeServiceName(_serviceName);
+                }
+                else
+                {
+                    _normalizedServiceName = string.Empty;
+                }
+            }
+        }
+
+        public static string NormalizeServiceName(string? serviceName)
+            => string.IsNullOrWhiteSpace(serviceName)
+                ? string.Empty
+                : serviceName.Trim().ToUpperInvariant();
 
         /// <summary>
         /// 展示名称

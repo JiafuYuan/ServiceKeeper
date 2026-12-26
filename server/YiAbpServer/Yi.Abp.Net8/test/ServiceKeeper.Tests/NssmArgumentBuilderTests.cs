@@ -23,6 +23,14 @@ public class NssmArgumentBuilderTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("a")]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    [InlineData("..")]
+    [InlineData(".abc")]
+    [InlineData("a..b")]
+    [InlineData("_abc")]
+    [InlineData("-abc")]
+    [InlineData("svc..01")]
     [InlineData("service name")]
     [InlineData("svc&calc")]
     [InlineData("svc;whoami")]
@@ -35,6 +43,61 @@ public class NssmArgumentBuilderTests
     public void ValidateServiceName_RejectsInvalidOrInjectionNames(string? invalidName)
     {
         Assert.Throws<UserFriendlyException>(() => NssmExecutor.ValidateServiceName(invalidName));
+    }
+
+    [Theory]
+    [InlineData("relative\\dir")]
+    [InlineData(".\\app")]
+    [InlineData("..\\app")]
+    [InlineData("app")]
+    [InlineData("\\rooted-no-drive")]
+    [InlineData("C:drive-relative")]
+    [InlineData("C:\\Services\\App\"Quote")]
+    [InlineData("C:\\Services\\App\tTab")]
+    [InlineData("C:\\Services\\App\nNewLine")]
+    [InlineData("C:\\Services\\App\0Null")]
+    [InlineData("C:\\Services\\App|Pipe")]
+    public void ValidateWorkDirectory_RejectsRelativeControlCharsAndQuotes(string invalidWorkDir)
+    {
+        Assert.Throws<UserFriendlyException>(() => NssmExecutor.ValidateWorkDirectory(invalidWorkDir));
+    }
+
+    [Theory]
+    [InlineData("app\"bad.exe")]
+    [InlineData("app\tbad.exe")]
+    [InlineData("app\nbad.exe")]
+    [InlineData("app\0bad.exe")]
+    [InlineData("C:relative.exe")]
+    [InlineData("\\rooted-no-drive.exe")]
+    public void ValidatePathField_RejectsControlCharsQuotesAndDriveRelativePaths(string invalidPath)
+    {
+        var workDir = @"C:\Services\Demo";
+        Assert.Throws<UserFriendlyException>(() =>
+            NssmExecutor.ValidatePathField(invalidPath, "主程序路径", required: true, workDir));
+    }
+
+    [Fact]
+    public void ResolveLogPath_AndBuildInstallArgs_HandleDriveRootWithoutDriveRelativePath()
+    {
+        var entity = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "RootDriveSvc",
+            DisplayName = "Root Drive Service",
+            WorkDirectory = @"C:\",
+            ExecutablePath = "worker.exe",
+            StdoutLogPath = string.Empty,
+            StderrLogPath = string.Empty
+        };
+
+        var stdout = NssmExecutor.ResolveLogPath(null, @"C:\", "stdout.log");
+        var stderr = NssmExecutor.ResolveLogPath(null, @"C:\", "stderr.log");
+        var commands = NssmExecutor.BuildInstallCommandArgLists(entity);
+
+        Assert.Equal(@"C:\logs\stdout.log", stdout);
+        Assert.Equal(@"C:\logs\stderr.log", stderr);
+        Assert.Contains(commands, c => c.SequenceEqual(new[] { "set", "RootDriveSvc", "AppDirectory", @"C:\" }));
+        Assert.Contains(commands, c => c.SequenceEqual(new[] { "set", "RootDriveSvc", "AppStdout", @"C:\logs\stdout.log" }));
+        Assert.Contains(commands, c => c.SequenceEqual(new[] { "set", "RootDriveSvc", "AppStderr", @"C:\logs\stderr.log" }));
     }
 
     [Fact]

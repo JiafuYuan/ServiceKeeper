@@ -142,12 +142,19 @@ function handleCurrentChange(val: number) {
   onSearch();
 }
 
+const INSTALLED_STATUSES: ServiceStatus[] = [
+  "Stopped",
+  "Starting",
+  "Running",
+  "Stopping",
+  "Paused"
+];
+
 function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceItem) {
   const isEditInstalled =
     mode === "编辑" &&
     row != null &&
-    row.lastKnownStatus !== "Unknown" &&
-    row.lastKnownStatus !== "NotInstalled";
+    INSTALLED_STATUSES.includes(row.lastKnownStatus);
 
   const formModel: ManagedServiceFormModel = {
     serviceName: row?.serviceName ?? "",

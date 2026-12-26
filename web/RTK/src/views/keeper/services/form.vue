@@ -15,14 +15,28 @@ const ruleFormRef = ref<FormInstance>();
 const formData = ref<ManagedServiceFormModel>(props.formInline);
 const newPattern = ref("");
 
-const SERVICE_NAME_REGEX = /^[A-Za-z0-9_.-]{2,64}$/;
+const SERVICE_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$/;
 
 const formRules: FormRules = {
   serviceName: [
     { required: true, message: "请输入 Windows 服务名", trigger: "blur" },
     {
-      pattern: SERVICE_NAME_REGEX,
-      message: "仅允许字母、数字、下划线(_)、点(.)、连字符(-)，长度 2~64 位",
+      validator: (_rule, value: string, callback) => {
+        const trimmed = (value ?? "").trim();
+        if (!trimmed) {
+          callback();
+          return;
+        }
+        if (!SERVICE_NAME_REGEX.test(trimmed) || trimmed.includes("..")) {
+          callback(
+            new Error(
+              "须以字母或数字开头，仅允许字母、数字、下划线(_)、点(.)、连字符(-)，长度 2~64 位，且不能包含连续点号(..)"
+            )
+          );
+          return;
+        }
+        callback();
+      },
       trigger: "blur"
     }
   ],
@@ -116,7 +130,7 @@ defineExpose({ getRef });
             clearable
           />
           <div class="text-xs text-gray-400 mt-1 leading-4">
-            格式：2~64 位，仅支持字母/数字/_ . -（已安装服务不可改名）
+            格式：2~64 位，须以字母或数字开头，仅支持字母/数字/_ . -，不可含连续点号(..)（已安装服务不可改名）
           </div>
         </el-form-item>
       </el-col>

@@ -176,10 +176,9 @@ namespace Yi.Framework.SqlSugarCore
             // 应用额外配置
             configAction?.Invoke(connectionConfig);
 
-            if (connectionConfig.DbType == DbType.Sqlite && !string.IsNullOrWhiteSpace(connectionConfig.ConnectionString))
+            if (connectionConfig.DbType == DbType.Sqlite)
             {
-                connectionConfig.ConnectionString =
-                    SqliteConnectionStringHelper.NormalizeAndEnsureDirectory(connectionConfig.ConnectionString);
+                SqliteConnectionStringHelper.ConfigureSqliteConnectionConfig(connectionConfig);
             }
 
             return connectionConfig;
@@ -282,9 +281,13 @@ namespace Yi.Framework.SqlSugarCore
                     break;
 
                 case DbType.Sqlite:
+                    var sqliteBackupPath = SqliteConnectionStringHelper.BuildBackupFilePath(
+                        SqlSugarClient.Ado.Connection.Database,
+                        AppContext.BaseDirectory);
+                    Directory.CreateDirectory(Path.GetDirectoryName(sqliteBackupPath)!);
                     SqlSugarClient.DbMaintenance.BackupDataBase(
-                        null, 
-                        $"{fileName}.db");
+                        null,
+                        sqliteBackupPath);
                     break;
 
                 case DbType.SqlServer:

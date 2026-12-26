@@ -25,7 +25,15 @@ namespace Yi.Abp.Domain.Managers
         public const string DefaultRotateBytes = "10485760";
 
         public static readonly Regex ServiceNameRegex = new(
-            "^[A-Za-z0-9_.-]{2,64}$",
+            "^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex ErrorCode5Regex = new(
+            @"(?:(?:error|code|err|错误|错误码)\s*[:：=]?\s*5\b|\(5\)|\[5\])",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex ErrorCode1060Regex = new(
+            @"(?<![0-9])1060(?![0-9])",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private readonly ServiceKeeperOptions _options;
@@ -41,10 +49,12 @@ namespace Yi.Abp.Domain.Managers
 
         public static void ValidateServiceName(string? serviceName)
         {
-            if (string.IsNullOrWhiteSpace(serviceName) || !ServiceNameRegex.IsMatch(serviceName))
+            if (string.IsNullOrWhiteSpace(serviceName) ||
+                !ServiceNameRegex.IsMatch(serviceName) ||
+                serviceName.Contains("..", StringComparison.Ordinal))
             {
                 throw new UserFriendlyException(
-                    "服务名格式不合法：仅允许字母、数字、下划线(_)、点(.)与连字符(-)，长度 2~64 位。");
+                    "服务名格式不合法：须以字母或数字开头，仅允许字母、数字、下划线(_)、点(.)与连字符(-)，长度 2~64 位，且不能包含连续点号(..)。");
             }
         }
 
@@ -55,9 +65,99 @@ namespace Yi.Abp.Domain.Managers
                 return;
             }
 
-            if (value.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            if (value.Any(char.IsControl))
             {
-                throw new UserFriendlyException($"{fieldName} 不能包含换行符或空字符。");
+                throw new UserFriendlyException($"{fieldName} 不能包含控制字符。");
+            }
+        }
+
+        public static string ValidateWorkDirectory(string? workDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(workDirectory))
+            {
+                throw new UserFriendlyException("工作目录不能为空。");
+            }
+
+            var trimmed = workDirectory.Trim();
+            ValidatePathCharacters(trimmed, "工作目录");
+
+            if (!Path.IsPathFullyQualified(trimmed))
+            {
+                throw new UserFriendlyException(
+                    "工作目录必须为完整绝对路径（例如 D:\\Services\\MyApp），不允许使用相对路径。");
+            }
+
+            try
+            {
+                return Path.GetFullPath(trimmed);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                throw new UserFriendlyException($"工作目录路径格式不合法：{ex.Message}");
+            }
+        }
+
+        public static string? ValidatePathField(
+            string? pathValue,
+            string fieldName,
+            bool required,
+            string? baseWorkDirectory = null)
+        {
+            if (string.IsNullOrWhiteSpace(pathValue))
+            {
+                if (required)
+                {
+                    throw new UserFriendlyException($"{fieldName}不能为空。");
+                }
+
+                return null;
+            }
+
+            var trimmed = pathValue.Trim();
+            ValidatePathCharacters(trimmed, fieldName);
+
+            var isDriveRelative = trimmed.Length >= 2 && trimmed[1] == ':' && !Path.IsPathFullyQualified(trimmed);
+            var isRootedWithoutDrive = Path.IsPathRooted(trimmed) && !Path.IsPathFullyQualified(trimmed);
+            if (isDriveRelative || isRootedWithoutDrive)
+            {
+                throw new UserFriendlyException($"{fieldName}不能使用驱动器相对路径或无盘符根路径，请提供完整绝对路径或相对工作目录的路径。");
+            }
+
+            try
+            {
+                if (Path.IsPathFullyQualified(trimmed))
+                {
+                    _ = Path.GetFullPath(trimmed);
+                }
+                else if (!string.IsNullOrWhiteSpace(baseWorkDirectory))
+                {
+                    _ = Path.GetFullPath(Path.Combine(baseWorkDirectory, trimmed));
+                }
+                else
+                {
+                    _ = Path.GetFullPath(trimmed);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                throw new UserFriendlyException($"{fieldName}路径格式不合法：{ex.Message}");
+            }
+
+            return trimmed;
+        }
+
+        private static void ValidatePathCharacters(string value, string fieldName)
+        {
+            ValidateNoControlChars(value, fieldName);
+
+            if (value.Contains('"'))
+            {
+                throw new UserFriendlyException($"{fieldName} 不能包含双引号(\")。");
+            }
+
+            if (value.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            {
+                throw new UserFriendlyException($"{fieldName} 包含非法路径字符。");
             }
         }
 
@@ -156,40 +256,28 @@ namespace Yi.Abp.Domain.Managers
 
         public static string ResolveExecutablePath(ManagedServiceEntity service)
         {
-            if (string.IsNullOrWhiteSpace(service.WorkDirectory))
-            {
-                throw new UserFriendlyException("工作目录不能为空。");
-            }
+            ArgumentNullException.ThrowIfNull(service);
 
-            if (string.IsNullOrWhiteSpace(service.ExecutablePath))
-            {
-                throw new UserFriendlyException("主程序路径不能为空。");
-            }
+            var fullWorkDir = ValidateWorkDirectory(service.WorkDirectory);
+            var validatedExePath = ValidatePathField(service.ExecutablePath, "主程序路径", required: true, fullWorkDir)!;
 
-            var workDir = service.WorkDirectory.Trim();
-            var exePath = service.ExecutablePath.Trim();
-            ValidateNoControlChars(workDir, "工作目录");
-            ValidateNoControlChars(exePath, "主程序路径");
-
-            return Path.IsPathRooted(exePath)
-                ? Path.GetFullPath(exePath)
-                : Path.GetFullPath(Path.Combine(workDir, exePath));
+            return Path.IsPathFullyQualified(validatedExePath)
+                ? Path.GetFullPath(validatedExePath)
+                : Path.GetFullPath(Path.Combine(fullWorkDir, validatedExePath));
         }
 
         public static string ResolveLogPath(string? configuredLogPath, string workDirectory, string defaultFileName)
         {
-            var workDir = workDirectory.Trim();
-            if (string.IsNullOrWhiteSpace(configuredLogPath))
+            var fullWorkDir = ValidateWorkDirectory(workDirectory);
+            var validatedLogPath = ValidatePathField(configuredLogPath, "日志路径", required: false, fullWorkDir);
+            if (string.IsNullOrWhiteSpace(validatedLogPath))
             {
-                return Path.GetFullPath(Path.Combine(workDir, "logs", defaultFileName));
+                return Path.GetFullPath(Path.Combine(fullWorkDir, "logs", defaultFileName));
             }
 
-            var trimmed = configuredLogPath.Trim();
-            ValidateNoControlChars(trimmed, "日志路径");
-
-            return Path.IsPathRooted(trimmed)
-                ? Path.GetFullPath(trimmed)
-                : Path.GetFullPath(Path.Combine(workDir, trimmed));
+            return Path.IsPathFullyQualified(validatedLogPath)
+                ? Path.GetFullPath(validatedLogPath)
+                : Path.GetFullPath(Path.Combine(fullWorkDir, validatedLogPath));
         }
 
         /// <summary>
@@ -201,7 +289,7 @@ namespace Yi.Abp.Domain.Managers
 
             ValidateServiceName(service.ServiceName);
             var serviceName = service.ServiceName.Trim();
-            var workDir = Path.GetFullPath(service.WorkDirectory.Trim());
+            var workDir = ValidateWorkDirectory(service.WorkDirectory);
             var executablePath = ResolveExecutablePath(service);
             var displayName = string.IsNullOrWhiteSpace(service.DisplayName)
                 ? serviceName
@@ -352,13 +440,42 @@ namespace Yi.Abp.Domain.Managers
                     return ServiceStatusEnum.Paused;
                 }
 
-                if (combined.Contains("Can't open service", StringComparison.OrdinalIgnoreCase) ||
-                    combined.Contains("OpenService", StringComparison.OrdinalIgnoreCase) ||
+                // 优先识别权限不足 / 拒绝访问（含错误码 5），避免被 OpenService 通用前缀误判为未安装
+                if (exitCode == 5 ||
+                    combined.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
+                    combined.Contains("拒绝访问", StringComparison.OrdinalIgnoreCase) ||
+                    combined.Contains("ERROR_ACCESS_DENIED", StringComparison.OrdinalIgnoreCase) ||
+                    ErrorCode5Regex.IsMatch(combined))
+                {
+                    return ServiceStatusEnum.Error;
+                }
+
+                // 仅在明确匹配未安装错误（含错误码 1060）时才判定为 NotInstalled
+                if (exitCode == 1060 ||
                     combined.Contains("指定的服务未安装", StringComparison.OrdinalIgnoreCase) ||
-                    combined.Contains("does not exist", StringComparison.OrdinalIgnoreCase))
+                    combined.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
+                    combined.Contains("ERROR_SERVICE_DOES_NOT_EXIST", StringComparison.OrdinalIgnoreCase) ||
+                    ErrorCode1060Regex.IsMatch(combined))
                 {
                     return ServiceStatusEnum.NotInstalled;
                 }
+
+                // 其他 OpenService / Can't open service 失败一律视为 Error
+                if (combined.Contains("Can't open service", StringComparison.OrdinalIgnoreCase) ||
+                    combined.Contains("OpenService", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ServiceStatusEnum.Error;
+                }
+            }
+
+            if (exitCode == 5)
+            {
+                return ServiceStatusEnum.Error;
+            }
+
+            if (exitCode == 1060)
+            {
+                return ServiceStatusEnum.NotInstalled;
             }
 
             if (exitCode != 0)
@@ -416,15 +533,46 @@ namespace Yi.Abp.Domain.Managers
                         TimeSpan.FromSeconds(DefaultDetectTimeoutSeconds),
                         cancellationToken);
 
+                    if (cmdResult.ExitCode == -1)
+                    {
+                        _logger.LogWarning(
+                            "检测到 NSSM 文件但无法启动执行（ExitCode=-1）：{Path}，错误：{Error}",
+                            resolvedPath,
+                            cmdResult.ErrorMessage);
+
+                        return new NssmDetectResult
+                        {
+                            IsAvailable = false,
+                            ResolvedPath = resolvedPath,
+                            Version = null,
+                            Source = resolution.Source,
+                            Message = string.IsNullOrWhiteSpace(cmdResult.ErrorMessage)
+                                ? $"已找到文件 {resolvedPath}，但无法启动执行。"
+                                : $"已找到文件 {resolvedPath}，但无法启动执行：{cmdResult.ErrorMessage}"
+                        };
+                    }
+
                     var cliVersion = ExtractVersionLine(cmdResult.StandardOutput, cmdResult.StandardError);
                     if (!string.IsNullOrWhiteSpace(cliVersion))
                     {
                         version = cliVersion;
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
-                    _logger.LogDebug(ex, "执行 nssm version 探测失败：{Path}", resolvedPath);
+                    _logger.LogWarning(ex, "执行 nssm version 探测失败：{Path}", resolvedPath);
+                    return new NssmDetectResult
+                    {
+                        IsAvailable = false,
+                        ResolvedPath = resolvedPath,
+                        Version = null,
+                        Source = resolution.Source,
+                        Message = $"已找到文件 {resolvedPath}，但执行探测失败：{ex.Message}"
+                    };
                 }
             }
 
@@ -446,7 +594,7 @@ namespace Yi.Abp.Domain.Managers
             var nssmPath = RequireNssmPath();
 
             // 执行前确保 stdout / stderr 父目录存在
-            var workDir = Path.GetFullPath(service.WorkDirectory.Trim());
+            var workDir = ValidateWorkDirectory(service.WorkDirectory);
             EnsureParentDirectory(ResolveLogPath(service.StdoutLogPath, workDir, "stdout.log"));
             EnsureParentDirectory(ResolveLogPath(service.StderrLogPath, workDir, "stderr.log"));
 
@@ -455,8 +603,9 @@ namespace Yi.Abp.Domain.Managers
             var timeout = TimeSpan.FromSeconds(Math.Max(DefaultControlTimeoutSeconds, _options.DefaultStopTimeoutSeconds));
 
             NssmCommandResult? lastResult = null;
-            foreach (var argList in commands)
+            for (var stepIndex = 0; stepIndex < commands.Count; stepIndex++)
             {
+                var argList = commands[stepIndex];
                 lastResult = await ExecuteProcessAsync(nssmPath, argList, timeout, cancellationToken);
                 if (!string.IsNullOrWhiteSpace(lastResult.StandardOutput))
                 {
@@ -470,6 +619,11 @@ namespace Yi.Abp.Domain.Managers
 
                 if (!lastResult.IsSuccess)
                 {
+                    if (stepIndex > 0)
+                    {
+                        await TryRollbackInstalledServiceAsync(nssmPath, service.ServiceName, stepIndex, lastResult.CommandDisplay);
+                    }
+
                     return new NssmCommandResult
                     {
                         IsSuccess = false,
@@ -493,6 +647,46 @@ namespace Yi.Abp.Domain.Managers
                 StandardError = combinedErr.ToString().Trim(),
                 ErrorMessage = string.Empty
             };
+        }
+
+        private async Task TryRollbackInstalledServiceAsync(
+            string nssmPath,
+            string serviceName,
+            int failedStepIndex,
+            string failedCommandDisplay)
+        {
+            var rollbackArgs = BuildRemoveArgs(serviceName);
+            try
+            {
+                _logger.LogWarning(
+                    "NSSM 安装第 {StepIndex} 步失败（{Command}），尝试执行 best-effort 回滚卸载服务 {ServiceName}",
+                    failedStepIndex,
+                    failedCommandDisplay,
+                    serviceName);
+
+                var rollbackResult = await ExecuteProcessAsync(
+                    nssmPath,
+                    rollbackArgs,
+                    TimeSpan.FromSeconds(DefaultControlTimeoutSeconds),
+                    CancellationToken.None);
+
+                if (rollbackResult.IsSuccess)
+                {
+                    _logger.LogInformation("NSSM 安装失败回滚卸载服务 {ServiceName} 成功。", serviceName);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "NSSM 安装失败回滚卸载服务 {ServiceName} 失败（ExitCode={ExitCode}）：{Error}",
+                        serviceName,
+                        rollbackResult.ExitCode,
+                        rollbackResult.ErrorMessage);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "NSSM 安装失败回滚卸载服务 {ServiceName} 时发生异常。", serviceName);
+            }
         }
 
         public Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default)
@@ -563,7 +757,7 @@ namespace Yi.Abp.Domain.Managers
             return ExecuteProcessAsync(nssmPath, args, timeout, cancellationToken);
         }
 
-        private async Task<NssmCommandResult> ExecuteProcessAsync(
+        protected virtual async Task<NssmCommandResult> ExecuteProcessAsync(
             string executablePath,
             IReadOnlyList<string> args,
             TimeSpan timeout,
@@ -586,6 +780,8 @@ namespace Yi.Abp.Domain.Managers
             }
 
             using var process = new Process { StartInfo = startInfo };
+            Task<byte[]>? stdoutTask = null;
+            Task<byte[]>? stderrTask = null;
             try
             {
                 if (!process.Start())
@@ -599,19 +795,35 @@ namespace Yi.Abp.Domain.Managers
                     };
                 }
 
-                var stdoutTask = ReadAllBytesAsync(process.StandardOutput.BaseStream, cancellationToken);
-                var stderrTask = ReadAllBytesAsync(process.StandardError.BaseStream, cancellationToken);
+                try
+                {
+                    process.StandardInput.Close();
+                }
+                catch
+                {
+                    // 忽略进程已提前退出导致的管道关闭竞态异常
+                }
 
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeoutCts.CancelAfter(timeout);
+
+                stdoutTask = ReadAllBytesAsync(process.StandardOutput.BaseStream, timeoutCts.Token);
+                stderrTask = ReadAllBytesAsync(process.StandardError.BaseStream, timeoutCts.Token);
 
                 try
                 {
                     await process.WaitForExitAsync(timeoutCts.Token);
                 }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                catch (OperationCanceledException)
                 {
                     TryKillProcess(process);
+                    await DrainStreamTasksAsync(stdoutTask, stderrTask);
+
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+
                     return new NssmCommandResult
                     {
                         IsSuccess = false,
@@ -621,8 +833,32 @@ namespace Yi.Abp.Domain.Managers
                     };
                 }
 
-                var stdoutBytes = await stdoutTask;
-                var stderrBytes = await stderrTask;
+                byte[] stdoutBytes;
+                byte[] stderrBytes;
+                try
+                {
+                    stdoutBytes = await stdoutTask;
+                    stderrBytes = await stderrTask;
+                }
+                catch (OperationCanceledException)
+                {
+                    TryKillProcess(process);
+                    await DrainStreamTasksAsync(stdoutTask, stderrTask);
+
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+
+                    return new NssmCommandResult
+                    {
+                        IsSuccess = false,
+                        ExitCode = -1,
+                        CommandDisplay = commandDisplay,
+                        ErrorMessage = $"执行 NSSM 命令超时（>{timeout.TotalSeconds:0}s）。"
+                    };
+                }
+
                 var stdout = SanitizeNssmOutput(DecodeProcessBytes(stdoutBytes));
                 var stderr = SanitizeNssmOutput(DecodeProcessBytes(stderrBytes));
                 var isSuccess = process.ExitCode == 0;
@@ -645,6 +881,8 @@ namespace Yi.Abp.Domain.Managers
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                TryKillProcess(process);
+                await DrainStreamTasksAsync(stdoutTask, stderrTask);
                 _logger.LogError(ex, "执行 NSSM 命令异常：{Command}", commandDisplay);
                 return new NssmCommandResult
                 {
@@ -653,6 +891,34 @@ namespace Yi.Abp.Domain.Managers
                     CommandDisplay = commandDisplay,
                     ErrorMessage = ex.Message
                 };
+            }
+        }
+
+        private static async Task DrainStreamTasksAsync(Task<byte[]>? stdoutTask, Task<byte[]>? stderrTask)
+        {
+            var tasks = new List<Task>(2);
+            if (stdoutTask != null)
+            {
+                tasks.Add(stdoutTask);
+            }
+
+            if (stderrTask != null)
+            {
+                tasks.Add(stderrTask);
+            }
+
+            if (tasks.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.WhenAll(tasks);
+            }
+            catch
+            {
+                // 吞掉取消或管道中断引发的异常，杜绝未观察任务异常
             }
         }
 

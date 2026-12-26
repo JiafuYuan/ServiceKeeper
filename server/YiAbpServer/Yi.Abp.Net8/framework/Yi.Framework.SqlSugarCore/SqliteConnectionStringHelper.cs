@@ -1,5 +1,6 @@
 using System.Data;
 using System.Data.Common;
+using System.Runtime.CompilerServices;
 using SqlSugar;
 
 namespace Yi.Framework.SqlSugarCore
@@ -11,6 +12,8 @@ namespace Yi.Framework.SqlSugarCore
     public static class SqliteConnectionStringHelper
     {
         public const int DefaultBusyTimeoutMs = 5000;
+
+        private static readonly ConditionalWeakTable<IDbConnection, object> StateChangeAttachedConnections = new();
 
         /// <summary>
         /// 若连接字符串中的 DataSource / Data Source 为相对路径，则基于 baseDirectory（默认 AppContext.BaseDirectory）
@@ -136,6 +139,56 @@ namespace Yi.Framework.SqlSugarCore
         }
 
         /// <summary>
+        /// 构造基于 baseDirectory（默认 AppContext.BaseDirectory）的 SQLite 备份文件完整路径，
+        /// 避免在 Windows Service 下落到 Environment.CurrentDirectory (System32)。
+        /// </summary>
+        public static string BuildBackupFilePath(
+            string? databaseName,
+            string? baseDirectory = null,
+            DateTime? timestamp = null)
+        {
+            var effectiveBaseDir = string.IsNullOrWhiteSpace(baseDirectory)
+                ? AppContext.BaseDirectory
+                : baseDirectory;
+            var backupDirectory = Path.Combine(effectiveBaseDir, "database_backup");
+            var safeDbName = string.IsNullOrWhiteSpace(databaseName) ? "main" : databaseName.Trim();
+            var timePrefix = (timestamp ?? DateTime.Now).ToString("yyyyMMdd_HHmmss");
+            return Path.Combine(backupDirectory, $"{timePrefix}_{safeDbName}.db");
+        }
+
+        /// <summary>
+        /// 统一为 SQLite 的 ConnectionConfig 规范化连接字符串路径并挂接连接打开钩子，
+        /// 确保主连接与所有 CopyNew() 派生连接均自动施加 busy_timeout。
+        /// </summary>
+        public static void ConfigureSqliteConnectionConfig(
+            ConnectionConfig connectionConfig,
+            int busyTimeoutMs = DefaultBusyTimeoutMs,
+            string? baseDirectory = null)
+        {
+            if (connectionConfig == null || connectionConfig.DbType != SqlSugar.DbType.Sqlite)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(connectionConfig.ConnectionString))
+            {
+                connectionConfig.ConnectionString =
+                    NormalizeAndEnsureDirectory(connectionConfig.ConnectionString, baseDirectory);
+            }
+
+            var timeout = busyTimeoutMs <= 0 ? DefaultBusyTimeoutMs : busyTimeoutMs;
+            connectionConfig.AopEvents ??= new AopEvents();
+
+            var previousHandler = connectionConfig.AopEvents.CheckConnectionExecuted;
+            connectionConfig.AopEvents.CheckConnectionExecuted = (conn, elapsed) =>
+            {
+                ApplyBusyTimeout(conn, timeout);
+                AttachStateChangeBusyTimeout(conn, timeout);
+                previousHandler?.Invoke(conn, elapsed);
+            };
+        }
+
+        /// <summary>
         /// 在 SQLite 数据库连接上启用 WAL 日志模式与忙等待超时，防止并发写锁库。
         /// </summary>
         public static void EnsureWalAndBusyTimeout(ISqlSugarClient db, int busyTimeoutMs = DefaultBusyTimeoutMs)
@@ -160,29 +213,48 @@ namespace Yi.Framework.SqlSugarCore
             }
 
             var timeout = busyTimeoutMs <= 0 ? DefaultBusyTimeoutMs : busyTimeoutMs;
-            if (db.Ado.Connection is not DbConnection connection)
+            AttachStateChangeBusyTimeout(db.Ado.Connection, timeout);
+        }
+
+        private static void AttachStateChangeBusyTimeout(IDbConnection? rawConnection, int timeout)
+        {
+            if (rawConnection is not DbConnection connection)
             {
                 return;
             }
 
-            connection.StateChange += (sender, args) =>
+            if (!StateChangeAttachedConnections.TryGetValue(connection, out _))
             {
-                if (args.OriginalState != ConnectionState.Open &&
-                    args.CurrentState == ConnectionState.Open &&
-                    sender is IDbConnection openConn)
+                StateChangeAttachedConnections.AddOrUpdate(connection, new object());
+                connection.StateChange += (sender, args) =>
                 {
-                    try
+                    if (args.OriginalState != ConnectionState.Open &&
+                        args.CurrentState == ConnectionState.Open &&
+                        sender is IDbConnection openConn)
                     {
-                        using var cmd = openConn.CreateCommand();
-                        cmd.CommandText = $"PRAGMA busy_timeout={timeout};";
-                        cmd.ExecuteNonQuery();
+                        ApplyBusyTimeout(openConn, timeout);
                     }
-                    catch
-                    {
-                        // 忽略瞬时 PRAGMA 设置异常，避免阻断正常连接
-                    }
-                }
-            };
+                };
+            }
+        }
+
+        private static void ApplyBusyTimeout(IDbConnection? connection, int timeout)
+        {
+            if (connection == null || connection.State != ConnectionState.Open)
+            {
+                return;
+            }
+
+            try
+            {
+                using var cmd = connection.CreateCommand();
+                cmd.CommandText = $"PRAGMA busy_timeout={timeout};";
+                cmd.ExecuteNonQuery();
+            }
+            catch
+            {
+                // 忽略瞬时 PRAGMA 设置异常，避免阻断正常连接
+            }
         }
 
         private static bool IsInMemoryDataSource(string value)
