@@ -30,6 +30,7 @@ using Volo.Abp.Swashbuckle;
 using Yi.Abp.Application;
 using Yi.Abp.Domain.Shared.Options;
 using Yi.Abp.SqlsugarCore;
+using Yi.Abp.Web.BackgroundServices;
 using Yi.Framework.AspNetCore;
 using Yi.Framework.AspNetCore.Authentication.OAuth;
 using Yi.Framework.AspNetCore.Microsoft.AspNetCore.Builder;
@@ -284,6 +285,7 @@ namespace Yi.Abp.Web
             context.Services.AddAuthorization();
 
             context.Services.AddSingleton<IContentTypeProvider, FileExtensionContentTypeProvider>();
+            context.Services.AddHostedService<ServiceMonitorHostedService>();
             service.AddHealthChecks();
 
             Configure<AbpEndpointRouterOptions>(options =>
