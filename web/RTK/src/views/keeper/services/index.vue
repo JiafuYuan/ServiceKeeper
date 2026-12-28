@@ -197,19 +197,23 @@ function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceIt
       const curData = options.props.formInline as ManagedServiceFormModel;
       formInstance?.validate(async (valid: boolean) => {
         if (!valid) return;
-        if (mode === "新增") {
-          await createManagedService(curData);
-          message(`托管服务「${curData.displayName}」已创建`, {
-            type: "success"
-          });
-        } else if (row) {
-          await updateManagedService(row.id, curData);
-          message(`托管服务「${curData.displayName}」已更新`, {
-            type: "success"
-          });
+        try {
+          if (mode === "新增") {
+            await createManagedService(curData);
+            message(`托管服务「${curData.displayName}」已创建`, {
+              type: "success"
+            });
+          } else if (row) {
+            await updateManagedService(row.id, curData);
+            message(`托管服务「${curData.displayName}」已更新`, {
+              type: "success"
+            });
+          }
+          done();
+          onSearch();
+        } catch {
+          /* 错误已由全局拦截器 Toast 提示，保持弹窗打开便于用户修正 */
         }
-        done();
-        onSearch();
       });
     }
   });

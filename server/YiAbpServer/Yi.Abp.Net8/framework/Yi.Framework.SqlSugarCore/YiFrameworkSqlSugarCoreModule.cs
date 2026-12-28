@@ -153,10 +153,15 @@ namespace Yi.Framework.SqlSugarCore
             {
                 await InitializeDatabase(serviceProvider, options);
             }
-            else if (options.DbType == DbType.Sqlite)
+            else
             {
                 var db = serviceProvider.GetRequiredService<ISqlSugarDbContext>().SqlSugarClient;
-                SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(db);
+                if (options.DbType == DbType.Sqlite)
+                {
+                    SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(db);
+                }
+
+                await RunAfterDatabaseInitializedMigrationsAsync(serviceProvider, db, codeFirstExecuted: false);
             }
 
             // 初始化种子数据
@@ -213,7 +218,30 @@ namespace Yi.Framework.SqlSugarCore
                     SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(codeFirstDb);
                 }
 
+                var migrations = serviceProvider.GetServices<ISqlSugarSchemaMigration>().ToList();
+                foreach (var migration in migrations)
+                {
+                    await migration.BeforeInitTablesAsync(codeFirstDb);
+                }
+
                 codeFirstDb.CodeFirst.InitTables(entityTypes.ToArray());
+
+                foreach (var migration in migrations)
+                {
+                    await migration.AfterDatabaseInitializedAsync(codeFirstDb, codeFirstExecuted: true);
+                }
+            }
+        }
+
+        private static async Task RunAfterDatabaseInitializedMigrationsAsync(
+            IServiceProvider serviceProvider,
+            ISqlSugarClient db,
+            bool codeFirstExecuted)
+        {
+            var migrations = serviceProvider.GetServices<ISqlSugarSchemaMigration>().ToList();
+            foreach (var migration in migrations)
+            {
+                await migration.AfterDatabaseInitializedAsync(db, codeFirstExecuted);
             }
         }
 

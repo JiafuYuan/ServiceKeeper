@@ -16,6 +16,45 @@ const formData = ref<ManagedServiceFormModel>(props.formInline);
 const newPattern = ref("");
 
 const SERVICE_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$/;
+const WINDOWS_DRIVE_ABS_PATH_REGEX = /^[A-Za-z]:[\\/]/;
+const WINDOWS_UNC_PATH_REGEX = /^\\\\[^\\]+\\[^\\]+/;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createPathCharsValidator(fieldLabel: string, required: boolean) {
+  return (_rule: unknown, value: string, callback: (error?: Error) => void) => {
+    const raw = value ?? "";
+    if (!raw.trim()) {
+      if (required) {
+        callback(new Error(`请输入${fieldLabel}`));
+        return;
+      }
+      if (hasControlChars(raw)) {
+        callback(new Error(`${fieldLabel}不能包含控制字符`));
+        return;
+      }
+      callback();
+      return;
+    }
+    if (hasControlChars(raw)) {
+      callback(new Error(`${fieldLabel}不能包含控制字符`));
+      return;
+    }
+    if (raw.includes('"')) {
+      callback(new Error(`${fieldLabel}不能包含双引号(")`));
+      return;
+    }
+    callback();
+  };
+}
 
 const formRules: FormRules = {
   serviceName: [
@@ -44,10 +83,57 @@ const formRules: FormRules = {
     { required: true, message: "请输入服务展示名称", trigger: "blur" }
   ],
   workDirectory: [
-    { required: true, message: "请输入工作目录（AppDirectory）", trigger: "blur" }
+    { required: true, message: "请输入工作目录（AppDirectory）", trigger: "blur" },
+    {
+      validator: (_rule, value: string, callback) => {
+        const raw = value ?? "";
+        if (!raw.trim()) {
+          callback(new Error("请输入工作目录（AppDirectory）"));
+          return;
+        }
+        if (hasControlChars(raw)) {
+          callback(new Error("工作目录不能包含控制字符"));
+          return;
+        }
+        const trimmed = raw.trim();
+        if (trimmed.includes('"')) {
+          callback(new Error('工作目录不能包含双引号(")'));
+          return;
+        }
+        if (
+          !WINDOWS_DRIVE_ABS_PATH_REGEX.test(trimmed) &&
+          !WINDOWS_UNC_PATH_REGEX.test(trimmed)
+        ) {
+          callback(
+            new Error(
+              "工作目录必须为 Windows 绝对路径（例如 D:\\Apps\\MyService 或 \\\\server\\share）"
+            )
+          );
+          return;
+        }
+        callback();
+      },
+      trigger: "blur"
+    }
   ],
   executablePath: [
-    { required: true, message: "请输入主程序路径", trigger: "blur" }
+    { required: true, message: "请输入主程序路径", trigger: "blur" },
+    {
+      validator: createPathCharsValidator("主程序路径", true),
+      trigger: "blur"
+    }
+  ],
+  stdoutLogPath: [
+    {
+      validator: createPathCharsValidator("标准输出日志路径", false),
+      trigger: "blur"
+    }
+  ],
+  stderrLogPath: [
+    {
+      validator: createPathCharsValidator("标准错误日志路径", false),
+      trigger: "blur"
+    }
   ],
   stopTimeoutSeconds: [
     { required: true, message: "请输入停服超时秒数", trigger: "blur" },
@@ -174,6 +260,9 @@ defineExpose({ getRef });
         placeholder="例如：D:\Services\OrderWorker"
         clearable
       />
+      <div class="text-xs text-gray-400 mt-1 leading-4">
+        请输入 Windows 绝对路径，例如 D:\Apps\MyService（支持盘符路径或 UNC 路径 \\server\share）
+      </div>
     </el-form-item>
 
     <el-form-item label="主程序路径" prop="executablePath">

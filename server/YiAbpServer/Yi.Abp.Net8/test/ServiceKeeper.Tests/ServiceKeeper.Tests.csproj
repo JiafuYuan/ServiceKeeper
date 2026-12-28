@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\framework\Yi.Framework.SqlSugarCore\Yi.Framework.SqlSugarCore.csproj" />
+    <ProjectReference Include="..\..\src\Yi.Abp.SqlSugarCore\Yi.Abp.SqlSugarCore.csproj" />
     <ProjectReference Include="..\..\src\Yi.Abp.Domain.Shared\Yi.Abp.Domain.Shared.csproj" />
     <ProjectReference Include="..\..\src\Yi.Abp.Domain\Yi.Abp.Domain.csproj" />
     <ProjectReference Include="..\..\src\Yi.Abp.Application.Contracts\Yi.Abp.Application.Contracts.csproj" />
