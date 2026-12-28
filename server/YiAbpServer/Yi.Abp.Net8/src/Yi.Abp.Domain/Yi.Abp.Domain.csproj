@@ -22,4 +22,8 @@
     <Folder Include="Repositories\" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="ServiceKeeper.Tests" />
+  </ItemGroup>
+
 </Project>

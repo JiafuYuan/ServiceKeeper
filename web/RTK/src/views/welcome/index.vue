@@ -3,12 +3,11 @@ import { ref, computed, onMounted } from "vue";
 import { useRouter } from "vue-router";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import {
-  getNssmInfo,
-  getManagedServiceList,
-  type NssmInfo,
-  type ManagedServiceItem,
-  type ServiceStatus
-} from "@/api/keeper/service";
+  getMonitorOverview,
+  pollMonitorNow,
+  type MonitorOverview
+} from "@/api/keeper/monitor";
+import type { ServiceStatus } from "@/api/keeper/service";
 
 defineOptions({
   name: "Welcome"
@@ -16,9 +15,8 @@ defineOptions({
 
 const router = useRouter();
 const loading = ref(false);
-const nssmInfo = ref<NssmInfo | null>(null);
-const services = ref<ManagedServiceItem[]>([]);
-const totalCount = ref(0);
+const polling = ref(false);
+const overview = ref<MonitorOverview | null>(null);
 
 const statusMap: Record<
   ServiceStatus,
@@ -34,93 +32,134 @@ const statusMap: Record<
   Error: { label: "异常", type: "danger" }
 };
 
-const runningCount = computed(
-  () => services.value.filter(s => s.lastKnownStatus === "Running").length
-);
-const stoppedOrUninstalledCount = computed(
-  () =>
-    services.value.filter(
-      s =>
-        s.lastKnownStatus === "Stopped" || s.lastKnownStatus === "NotInstalled"
-    ).length
-);
-const errorCount = computed(
-  () => services.value.filter(s => s.lastKnownStatus === "Error").length
-);
+const statsCards = computed(() => {
+  const o = overview.value;
+  const total = o?.totalCount ?? 0;
+  const running = o?.runningCount ?? 0;
+  const stoppedOrUninstalled = (o?.stoppedCount ?? 0) + (o?.notInstalledCount ?? 0);
+  const errorCount = o?.errorCount ?? 0;
 
-const statsCards = computed(() => [
-  {
-    title: "托管服务总数",
-    value: totalCount.value,
-    sub: "已在 ServiceKeeper 纳管",
-    icon: "ri:server-line",
-    color: "#409EFF",
-    bg: "#ecf5ff"
-  },
-  {
-    title: "运行中服务",
-    value: runningCount.value,
-    sub: "状态为 Running",
-    icon: "ri:checkbox-circle-line",
-    color: "#67C23A",
-    bg: "#f0f9eb"
-  },
-  {
-    title: "已停止 / 未安装",
-    value: stoppedOrUninstalledCount.value,
-    sub: "可前往服务管理执行安装或启动",
-    icon: "ri:pause-circle-line",
-    color: "#E6A23C",
-    bg: "#fdf6ec"
-  },
-  {
-    title: "异常状态服务",
-    value: errorCount.value,
-    sub: errorCount.value === 0 ? "当前无异常服务" : "请及时排查服务日志",
-    icon: "ri:alert-line",
-    color: errorCount.value > 0 ? "#F56C6C" : "#67C23A",
-    bg: errorCount.value > 0 ? "#fef0f0" : "#f0f9eb"
-  }
-]);
+  return [
+    {
+      title: "托管服务总数",
+      value: total,
+      sub: "已在 ServiceKeeper 纳管",
+      icon: "ri:server-line",
+      color: "#409EFF",
+      bg: "#ecf5ff",
+      to: "/keeper/services"
+    },
+    {
+      title: "运行中服务",
+      value: running,
+      sub: "实时监控状态为 Running",
+      icon: "ri:checkbox-circle-line",
+      color: "#67C23A",
+      bg: "#f0f9eb",
+      to: "/keeper/monitor"
+    },
+    {
+      title: "已停止 / 未安装",
+      value: stoppedOrUninstalled,
+      sub: `已停止 ${o?.stoppedCount ?? 0} · 未安装 ${o?.notInstalledCount ?? 0}`,
+      icon: "ri:pause-circle-line",
+      color: "#E6A23C",
+      bg: "#fdf6ec",
+      to: "/keeper/services"
+    },
+    {
+      title: "异常状态服务",
+      value: errorCount,
+      sub: errorCount === 0 ? "当前无异常服务" : "请前往运行监控排查日志",
+      icon: "ri:alert-line",
+      color: errorCount > 0 ? "#F56C6C" : "#67C23A",
+      bg: errorCount > 0 ? "#fef0f0" : "#f0f9eb",
+      to: "/keeper/monitor"
+    }
+  ];
+});
+
+const statusDistribution = computed(() => {
+  const o = overview.value;
+  const total = o?.totalCount || 0;
+  const pct = (count: number) =>
+    total > 0 ? Math.round((count / total) * 100) : 0;
+
+  return [
+    {
+      label: "运行中",
+      count: o?.runningCount ?? 0,
+      percent: pct(o?.runningCount ?? 0),
+      status: "success" as const
+    },
+    {
+      label: "已停止",
+      count: o?.stoppedCount ?? 0,
+      percent: pct(o?.stoppedCount ?? 0),
+      status: "warning" as const
+    },
+    {
+      label: "未安装",
+      count: o?.notInstalledCount ?? 0,
+      percent: pct(o?.notInstalledCount ?? 0),
+      status: undefined
+    },
+    {
+      label: "异常",
+      count: o?.errorCount ?? 0,
+      percent: pct(o?.errorCount ?? 0),
+      status: "exception" as const
+    }
+  ];
+});
 
 async function loadOverview() {
   loading.value = true;
   try {
-    const [nssmRes, listRes] = await Promise.all([
-      getNssmInfo(),
-      getManagedServiceList({ skipCount: 1, maxResultCount: 100 })
-    ]);
-    nssmInfo.value = nssmRes.data;
-    services.value = listRes.data.items;
-    totalCount.value = listRes.data.totalCount;
+    const res = await getMonitorOverview();
+    overview.value = res.data;
+  } catch {
+    /* 错误已由全局拦截器提示 */
   } finally {
     loading.value = false;
   }
 }
 
+async function handlePollNow() {
+  polling.value = true;
+  try {
+    const res = await pollMonitorNow();
+    overview.value = res.data;
+  } catch {
+    /* 错误已由全局拦截器提示 */
+  } finally {
+    polling.value = false;
+  }
+}
+
 onMounted(() => {
-  loadOverview();
+  void loadOverview();
 });
 </script>
 
 <template>
   <div v-loading="loading" class="p-1">
-    <!-- 顶部欢迎与 NSSM 状态栏 -->
+    <!-- 顶部 NSSM 与后台监控引擎状态横幅 -->
     <el-alert
-      v-if="nssmInfo"
+      v-if="overview"
       class="mb-4"
-      :type="nssmInfo.isAvailable ? 'success' : 'warning'"
+      :type="overview.nssm.isAvailable ? 'success' : 'warning'"
       show-icon
       :closable="false"
       :title="
-        nssmInfo.isAvailable
-          ? `ServiceKeeper 就绪 · NSSM ${nssmInfo.version || 'unknown'}（来源：${nssmInfo.source}）`
+        overview.nssm.isAvailable
+          ? `ServiceKeeper 就绪 · NSSM ${overview.nssm.version || 'unknown'}（${overview.nssm.source}） · 后台监控引擎${overview.engine.isEngineRunning ? '运行中' : '未运行'}`
           : '未检测到 NSSM 可执行文件'
       "
       :description="
-        nssmInfo.isAvailable
-          ? `当前 NSSM 路径：${nssmInfo.resolvedPath}`
-          : nssmInfo.message
+        overview.nssm.isAvailable
+          ? `NSSM 路径：${overview.nssm.resolvedPath} ｜ 最近心跳：${overview.engine.lastHeartbeatTime || '初始化中'}（周期 ${overview.engine.intervalSeconds}s）`
+          : overview.nssm.message
       "
     />
 
@@ -137,7 +176,7 @@ onMounted(() => {
         <el-card
           shadow="hover"
           class="cursor-pointer transition-all"
-          @click="router.push('/keeper/services')"
+          @click="router.push(card.to)"
         >
           <div class="flex items-center justify-between">
             <div>
@@ -159,43 +198,89 @@ onMounted(() => {
       </el-col>
     </el-row>
 
-    <!-- NSSM 环境详情与快捷入口 -->
+    <!-- 监控与 NSSM 状态详情 + 状态分布与快捷入口 -->
     <el-row :gutter="16" class="mb-4">
       <el-col :xs="24" :lg="15" class="mb-4 lg:mb-0">
-        <el-card shadow="never">
+        <el-card shadow="never" class="h-full">
           <template #header>
             <div class="flex items-center justify-between">
-              <span class="font-semibold">NSSM 托管引擎状态</span>
-              <el-button
-                size="small"
-                :icon="useRenderIcon('ep:refresh')"
-                @click="loadOverview"
-              >
-                刷新概览
-              </el-button>
+              <span class="font-semibold">运行引擎与状态分布</span>
+              <div class="flex items-center gap-2">
+                <el-button
+                  size="small"
+                  :icon="useRenderIcon('ri:pulse-line')"
+                  :loading="polling"
+                  @click="handlePollNow"
+                >
+                  立即巡检
+                </el-button>
+                <el-button
+                  size="small"
+                  :icon="useRenderIcon('ep:refresh')"
+                  @click="loadOverview"
+                >
+                  刷新概览
+                </el-button>
+              </div>
             </div>
           </template>
-          <el-descriptions v-if="nssmInfo" :column="2" border size="small">
-            <el-descriptions-item label="探测状态">
+
+          <el-descriptions
+            v-if="overview"
+            :column="2"
+            border
+            size="small"
+            class="mb-4"
+          >
+            <el-descriptions-item label="NSSM 状态">
               <el-tag
-                :type="nssmInfo.isAvailable ? 'success' : 'danger'"
+                :type="overview.nssm.isAvailable ? 'success' : 'danger'"
                 size="small"
               >
-                {{ nssmInfo.isAvailable ? "可用" : "未就绪" }}
+                {{ overview.nssm.isAvailable ? "可用" : "未就绪" }}
               </el-tag>
+              <span class="ml-2 text-xs text-gray-500">
+                {{ overview.nssm.version || "-" }}（{{ overview.nssm.source }}）
+              </span>
             </el-descriptions-item>
-            <el-descriptions-item label="NSSM 版本">
-              {{ nssmInfo.version || "-" }}
+            <el-descriptions-item label="监控引擎">
+              <el-tag
+                :type="overview.engine.isEngineRunning ? 'success' : 'danger'"
+                size="small"
+              >
+                {{ overview.engine.isEngineRunning ? "运行中" : "已停止" }}
+              </el-tag>
+              <span class="ml-2 text-xs text-gray-500">
+                周期 {{ overview.engine.intervalSeconds }}s · 已巡检
+                {{ overview.engine.totalPollCycles }} 轮
+              </span>
             </el-descriptions-item>
-            <el-descriptions-item label="探测来源">
-              <el-tag size="small" effect="plain">{{ nssmInfo.source }}</el-tag>
+            <el-descriptions-item label="最近心跳时间">
+              {{ overview.engine.lastHeartbeatTime || "等待首轮心跳" }}
             </el-descriptions-item>
-            <el-descriptions-item label="路径详情">
+            <el-descriptions-item label="NSSM 路径">
               <span class="font-mono text-xs break-all">
-                {{ nssmInfo.resolvedPath || "未找到" }}
+                {{ overview.nssm.resolvedPath || "未找到" }}
               </span>
             </el-descriptions-item>
           </el-descriptions>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div v-for="item in statusDistribution" :key="item.label">
+              <div class="flex justify-between text-xs mb-1">
+                <span class="text-gray-600">{{ item.label }}</span>
+                <span class="font-mono text-gray-500">
+                  {{ item.count }} ({{ item.percent }}%)
+                </span>
+              </div>
+              <el-progress
+                :percentage="item.percent"
+                :status="item.status"
+                :stroke-width="8"
+                :show-text="false"
+              />
+            </div>
+          </div>
         </el-card>
       </el-col>
 
@@ -210,14 +295,15 @@ onMounted(() => {
               :icon="useRenderIcon('ri:apps-2-line')"
               @click="router.push('/keeper/services')"
             >
-              进入服务管理
+              服务管理
             </el-button>
             <el-button
+              type="success"
               plain
-              :icon="useRenderIcon('ep:refresh')"
-              @click="loadOverview"
+              :icon="useRenderIcon('ri:pulse-line')"
+              @click="router.push('/keeper/monitor')"
             >
-              重新探测环境
+              运行监控
             </el-button>
             <el-button
               plain
@@ -234,32 +320,42 @@ onMounted(() => {
               系统操作日志
             </el-button>
           </div>
-          <div class="mt-4 p-3 rounded bg-gray-50 dark:bg-gray-800 text-xs text-gray-500 leading-6">
-            ServiceKeeper 基于 SQLite（WAL 模式）与 NSSM 构建，支持作为 Windows
-            Service 零外部依赖运行。
+          <div
+            class="mt-4 p-3 rounded bg-gray-50 dark:bg-gray-800 text-xs text-gray-500 leading-6"
+          >
+            ServiceKeeper 基于 SQLite（WAL 模式）与 NSSM 构建，支持在线配置文件安全编辑（JSON 校验与自动 .bak 备份）、只读 Windows SCM 进程监控与实时日志流拉取。
           </div>
         </el-card>
       </el-col>
     </el-row>
 
-    <!-- 托管服务一览 -->
+    <!-- 托管服务实时监控一览 -->
     <el-card shadow="never">
       <template #header>
         <div class="flex items-center justify-between">
-          <span class="font-semibold">托管服务一览</span>
-          <el-button
-            link
-            type="primary"
-            @click="router.push('/keeper/services')"
-          >
-            管理全部服务
-          </el-button>
+          <span class="font-semibold">托管服务实时状态一览</span>
+          <div class="flex items-center gap-3">
+            <el-button
+              link
+              type="primary"
+              @click="router.push('/keeper/monitor')"
+            >
+              进入运行监控
+            </el-button>
+            <el-button
+              link
+              type="primary"
+              @click="router.push('/keeper/services')"
+            >
+              管理全部服务
+            </el-button>
+          </div>
         </div>
       </template>
       <el-table
-        :data="services.slice(0, 10)"
+        :data="(overview?.services || []).slice(0, 10)"
         size="small"
-        empty-text="暂无托管服务，点击“进入服务管理”新增第一个托管服务"
+        empty-text="暂无托管服务，点击“服务管理”新增第一个托管服务"
       >
         <el-table-column
           prop="serviceName"
@@ -277,10 +373,24 @@ onMounted(() => {
           <template #default="{ row }">
             <el-tag
               size="small"
-              :type="statusMap[row.lastKnownStatus as ServiceStatus]?.type ?? 'info'"
+              :type="statusMap[row.status as ServiceStatus]?.type ?? 'info'"
             >
-              {{ statusMap[row.lastKnownStatus as ServiceStatus]?.label ?? row.lastKnownStatus }}
+              {{ statusMap[row.status as ServiceStatus]?.label ?? row.status }}
             </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="PID" width="85" align="center">
+          <template #default="{ row }">
+            <span v-if="row.pid" class="font-mono">{{ row.pid }}</span>
+            <span v-else class="text-gray-400">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="内存 (MB)" width="100" align="right">
+          <template #default="{ row }">
+            <span v-if="row.workingSetMb != null" class="font-mono">
+              {{ Number(row.workingSetMb).toFixed(1) }} MB
+            </span>
+            <span v-else class="text-gray-400">-</span>
           </template>
         </el-table-column>
         <el-table-column
@@ -289,20 +399,7 @@ onMounted(() => {
           min-width="200"
           show-overflow-tooltip
         />
-        <el-table-column
-          prop="currentVersion"
-          label="版本"
-          width="110"
-        >
-          <template #default="{ row }">
-            {{ row.currentVersion || "-" }}
-          </template>
-        </el-table-column>
-        <el-table-column
-          prop="lastCheckTime"
-          label="最后巡检时间"
-          width="165"
-        >
+        <el-table-column label="最后巡检时间" width="165">
           <template #default="{ row }">
             {{ row.lastCheckTime || "尚未巡检" }}
           </template>

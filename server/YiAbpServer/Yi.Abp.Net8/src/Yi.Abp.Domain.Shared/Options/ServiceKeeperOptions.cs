@@ -48,6 +48,12 @@ namespace Yi.Abp.Domain.Shared.Options
         /// </summary>
         public string PackagesRootDir { get; set; } = "packages";
 
+        /// <summary>
+        /// 允许读取的外部日志根目录白名单（默认空：严格锁定日志读取在各服务 WorkDirectory 内）
+        /// 支持绝对路径或相对 AppContext.BaseDirectory 的路径。
+        /// </summary>
+        public List<string> AllowedLogRoots { get; set; } = new();
+
         public string GetDataRootPath(string? baseDirectory = null)
             => ResolvePath(DataRootDir, "data", baseDirectory);
 
@@ -56,6 +62,52 @@ namespace Yi.Abp.Domain.Shared.Options
 
         public string GetPackagesRootPath(string? baseDirectory = null)
             => ResolvePath(PackagesRootDir, "packages", baseDirectory);
+
+        public IReadOnlyList<string> GetAllowedLogRootPaths(string? baseDirectory = null)
+        {
+            if (AllowedLogRoots == null || AllowedLogRoots.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            var effectiveBase = string.IsNullOrWhiteSpace(baseDirectory)
+                ? AppContext.BaseDirectory
+                : baseDirectory;
+
+            var comparer = OperatingSystem.IsWindows()
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal;
+
+            var results = new List<string>(AllowedLogRoots.Count);
+            foreach (var raw in AllowedLogRoots)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                var trimmed = raw.Trim();
+                // 拒绝驱动器相对路径或无盘符根路径
+                if (Path.IsPathRooted(trimmed) && !Path.IsPathFullyQualified(trimmed))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var full = Path.IsPathFullyQualified(trimmed)
+                        ? Path.GetFullPath(trimmed)
+                        : Path.GetFullPath(Path.Combine(effectiveBase, trimmed));
+                    results.Add(Path.TrimEndingDirectorySeparator(full));
+                }
+                catch
+                {
+                    // 忽略非法路径配置
+                }
+            }
+
+            return results.Distinct(comparer).ToList();
+        }
 
         public string? GetConfiguredNssmPath(string? baseDirectory = null)
         {

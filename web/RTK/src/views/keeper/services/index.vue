@@ -8,6 +8,12 @@ import { PureTableBar } from "@/components/RePureTableBar";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import type { PaginationProps } from "@pureadmin/table";
 import ServiceForm from "./form.vue";
+import ConfigDrawer, {
+  type ConfigDrawerServiceTarget
+} from "./ConfigDrawer.vue";
+import LogViewerDrawer, {
+  type LogViewerServiceTarget
+} from "@/views/keeper/components/LogViewerDrawer.vue";
 import {
   DEFAULT_PRESERVE_PATTERNS,
   getManagedServiceList,
@@ -41,6 +47,10 @@ const nssmLoading = ref(false);
 const nssmInfo = ref<NssmInfo | null>(null);
 const dataList = ref<ManagedServiceItem[]>([]);
 const rowActionLoading = ref<Record<string, boolean>>({});
+const configDrawerVisible = ref(false);
+const configTarget = ref<ConfigDrawerServiceTarget | null>(null);
+const logDrawerVisible = ref(false);
+const logTarget = ref<LogViewerServiceTarget | null>(null);
 
 const queryForm = reactive({
   keyword: "",
@@ -90,7 +100,7 @@ const columns: TableColumnList = [
   { label: "主程序", prop: "executablePath", minWidth: 170, showOverflowTooltip: true },
   { label: "当前版本", prop: "currentVersion", width: 110, slot: "currentVersion" },
   { label: "最后巡检时间", prop: "lastCheckTime", width: 165, slot: "lastCheckTime" },
-  { label: "操作", fixed: "right", width: 340, slot: "operation" }
+  { label: "操作", fixed: "right", width: 420, slot: "operation" }
 ];
 
 async function loadNssmInfo() {
@@ -227,11 +237,15 @@ async function runControlAction(
   confirmType: "warning" | "error" | "info" = "warning"
 ) {
   if (confirmMessage) {
-    await ElMessageBox.confirm(confirmMessage, `确认${actionLabel}`, {
-      confirmButtonText: `确认${actionLabel}`,
-      cancelButtonText: "取消",
-      type: confirmType
-    });
+    try {
+      await ElMessageBox.confirm(confirmMessage, `确认${actionLabel}`, {
+        confirmButtonText: `确认${actionLabel}`,
+        cancelButtonText: "取消",
+        type: confirmType
+      });
+    } catch {
+      return;
+    }
   }
 
   rowActionLoading.value[row.id] = true;
@@ -241,9 +255,29 @@ async function runControlAction(
       type: res.data.isSuccess ? "success" : "error"
     });
     await onSearch();
+  } catch {
+    /* 错误已由全局拦截器提示 */
   } finally {
     rowActionLoading.value[row.id] = false;
   }
+}
+
+function openConfigDrawer(row: ManagedServiceItem) {
+  configTarget.value = {
+    id: row.id,
+    serviceName: row.serviceName,
+    displayName: row.displayName
+  };
+  configDrawerVisible.value = true;
+}
+
+function openLogDrawer(row: ManagedServiceItem) {
+  logTarget.value = {
+    id: row.id,
+    serviceName: row.serviceName,
+    displayName: row.displayName
+  };
+  logDrawerVisible.value = true;
 }
 
 function handleInstall(row: ManagedServiceItem) {
@@ -303,20 +337,26 @@ async function handleRefreshStatus(row: ManagedServiceItem) {
 }
 
 async function handleDelete(row: ManagedServiceItem) {
-  await ElMessageBox.confirm(
-    `确定删除托管服务记录「${row.serviceName}」吗？（不会自动卸载 Windows 服务，请先确认已停止并卸载）`,
-    "确认删除",
-    {
-      confirmButtonText: "删除",
-      cancelButtonText: "取消",
-      type: "error"
-    }
-  );
+  try {
+    await ElMessageBox.confirm(
+      `确定删除托管服务记录「${row.serviceName}」吗？（不会自动卸载 Windows 服务，请先确认已停止并卸载）`,
+      "确认删除",
+      {
+        confirmButtonText: "删除",
+        cancelButtonText: "取消",
+        type: "error"
+      }
+    );
+  } catch {
+    return;
+  }
   rowActionLoading.value[row.id] = true;
   try {
     await deleteManagedService(row.id);
     message(`已删除「${row.serviceName}」`, { type: "success" });
     await onSearch();
+  } catch {
+    /* 错误已由全局拦截器提示 */
   } finally {
     rowActionLoading.value[row.id] = false;
   }
@@ -552,6 +592,22 @@ onMounted(() => {
                 link
                 type="primary"
                 size="small"
+                @click="openConfigDrawer(row)"
+              >
+                配置管理
+              </el-button>
+              <el-button
+                link
+                type="primary"
+                size="small"
+                @click="openLogDrawer(row)"
+              >
+                实时日志
+              </el-button>
+              <el-button
+                link
+                type="primary"
+                size="small"
                 @click="openDialog('编辑', row)"
               >
                 编辑
@@ -570,5 +626,15 @@ onMounted(() => {
         </pure-table>
       </template>
     </PureTableBar>
+
+    <!-- 在线配置管理抽屉 -->
+    <ConfigDrawer
+      v-model:visible="configDrawerVisible"
+      :service="configTarget"
+      @restarted="onSearch"
+    />
+
+    <!-- 实时日志查看抽屉 -->
+    <LogViewerDrawer v-model:visible="logDrawerVisible" :service="logTarget" />
   </div>
 </template>

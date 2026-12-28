@@ -2,6 +2,7 @@ using Volo.Abp.Data;
 using Volo.Abp.DependencyInjection;
 using Volo.Abp.Guids;
 using Yi.Framework.Rbac.Domain.Entities;
+using Yi.Framework.Rbac.Domain.Shared.Consts;
 using Yi.Framework.Rbac.Domain.Shared.Enums;
 using Yi.Framework.SqlSugarCore.Abstractions;
 
@@ -20,104 +21,111 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
 
         public async Task SeedAsync(DataSeedContext context)
         {
-            if (!await _repository.IsAnyAsync(x => x.MenuName == "服务托管" && x.MenuSource == MenuSourceEnum.Pure))
+            var existingMenus = await _repository._DbQueryable
+                .Where(x => !x.IsDeleted && x.MenuSource == MenuSourceEnum.Pure)
+                .ToListAsync();
+
+            var toInsert = new List<MenuAggregateRoot>();
+
+            EnsureServiceKeeperMenus(existingMenus, toInsert);
+            EnsureSystemMenus(existingMenus, toInsert);
+
+            if (toInsert.Count > 0)
             {
-                await _repository.InsertManyAsync(GetServiceKeeperMenus());
+                ApplyDefaults(toInsert);
+                await _repository.InsertManyAsync(toInsert);
             }
 
-            if (!await _repository.IsAnyAsync(x => x.MenuName == "系统管理" && x.MenuSource == MenuSourceEnum.Pure))
+            await EnsureAdminRoleMenusAsync(existingMenus);
+        }
+
+        private void EnsureServiceKeeperMenus(
+            List<MenuAggregateRoot> existingMenus,
+            List<MenuAggregateRoot> toInsert)
+        {
+            var keeperRoot = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: Guid.Empty,
+                menuName: "服务托管",
+                menuType: MenuTypeEnum.Catalogue,
+                router: "/keeper",
+                component: null,
+                routerName: null,
+                permissionCode: null,
+                menuIcon: "ri:server-line",
+                orderNum: 10);
+
+            var servicesMenu = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: keeperRoot.Id,
+                menuName: "服务管理",
+                menuType: MenuTypeEnum.Menu,
+                router: "/keeper/services",
+                component: "keeper/services/index",
+                routerName: "KeeperServices",
+                permissionCode: "keeper:service:list",
+                menuIcon: "ri:apps-2-line",
+                orderNum: 1);
+
+            foreach (var (name, code, order) in new[]
             {
-                await _repository.InsertManyAsync(GetSystemMenus());
+                ("服务新增", "keeper:service:add", 100),
+                ("服务修改", "keeper:service:edit", 99),
+                ("服务删除", "keeper:service:remove", 98),
+                ("服务控制", "keeper:service:control", 97),
+                ("配置查看", "keeper:config:read", 96),
+                ("配置编辑", "keeper:config:edit", 95)
+            })
+            {
+                EnsureButtonPermission(existingMenus, toInsert, servicesMenu.Id, name, code, order);
             }
+
+            EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: keeperRoot.Id,
+                menuName: "运行监控",
+                menuType: MenuTypeEnum.Menu,
+                router: "/keeper/monitor",
+                component: "keeper/monitor/index",
+                routerName: "KeeperMonitor",
+                permissionCode: "keeper:monitor:view",
+                menuIcon: "ri:pulse-line",
+                orderNum: 2);
         }
 
-        private List<MenuAggregateRoot> GetServiceKeeperMenus()
+        private void EnsureSystemMenus(
+            List<MenuAggregateRoot> existingMenus,
+            List<MenuAggregateRoot> toInsert)
         {
-            var entities = new List<MenuAggregateRoot>();
-
-            var keeperRoot = new MenuAggregateRoot(_guidGenerator.Create(), Guid.Empty)
-            {
-                MenuName = "服务托管",
-                MenuType = MenuTypeEnum.Catalogue,
-                Router = "/keeper",
-                MenuIcon = "ri:server-line",
-                OrderNum = 10
-            };
-            entities.Add(keeperRoot);
-
-            var servicesMenu = new MenuAggregateRoot(_guidGenerator.Create(), keeperRoot.Id)
-            {
-                MenuName = "服务管理",
-                PermissionCode = "keeper:service:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/keeper/services",
-                Component = "keeper/services/index",
-                RouterName = "KeeperServices",
-                MenuIcon = "ri:apps-2-line",
-                OrderNum = 1
-            };
-            entities.Add(servicesMenu);
-
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
-            {
-                MenuName = "服务新增",
-                PermissionCode = "keeper:service:add",
-                MenuType = MenuTypeEnum.Component,
-                OrderNum = 100
-            });
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
-            {
-                MenuName = "服务修改",
-                PermissionCode = "keeper:service:edit",
-                MenuType = MenuTypeEnum.Component,
-                OrderNum = 99
-            });
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
-            {
-                MenuName = "服务删除",
-                PermissionCode = "keeper:service:remove",
-                MenuType = MenuTypeEnum.Component,
-                OrderNum = 98
-            });
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
-            {
-                MenuName = "服务控制",
-                PermissionCode = "keeper:service:control",
-                MenuType = MenuTypeEnum.Component,
-                OrderNum = 97
-            });
-
-            ApplyDefaults(entities);
-            return entities;
-        }
-
-        private List<MenuAggregateRoot> GetSystemMenus()
-        {
-            var entities = new List<MenuAggregateRoot>();
-
-            var system = new MenuAggregateRoot(_guidGenerator.Create(), Guid.Empty)
-            {
-                MenuName = "系统管理",
-                MenuType = MenuTypeEnum.Catalogue,
-                Router = "/system",
-                MenuIcon = "ri:settings-3-line",
-                OrderNum = 100
-            };
-            entities.Add(system);
+            var system = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: Guid.Empty,
+                menuName: "系统管理",
+                menuType: MenuTypeEnum.Catalogue,
+                router: "/system",
+                component: null,
+                routerName: null,
+                permissionCode: null,
+                menuIcon: "ri:settings-3-line",
+                orderNum: 100);
 
             // 用户管理
-            var user = new MenuAggregateRoot(_guidGenerator.Create(), system.Id)
-            {
-                MenuName = "用户管理",
-                PermissionCode = "system:user:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/system/user/index",
-                Component = "system/user/index",
-                MenuIcon = "ri:admin-line",
-                OrderNum = 100,
-                RouterName = "SystemUser"
-            };
-            entities.Add(user);
+            var user = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: system.Id,
+                menuName: "用户管理",
+                menuType: MenuTypeEnum.Menu,
+                router: "/system/user/index",
+                component: "system/user/index",
+                routerName: "SystemUser",
+                permissionCode: "system:user:list",
+                menuIcon: "ri:admin-line",
+                orderNum: 100);
 
             foreach (var (name, code) in new[]
             {
@@ -128,28 +136,22 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
                 ("重置密码", "system:user:resetPwd")
             })
             {
-                entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), user.Id)
-                {
-                    MenuName = name,
-                    PermissionCode = code,
-                    MenuType = MenuTypeEnum.Component,
-                    OrderNum = 100
-                });
+                EnsureButtonPermission(existingMenus, toInsert, user.Id, name, code, 100);
             }
 
             // 角色管理
-            var role = new MenuAggregateRoot(_guidGenerator.Create(), system.Id)
-            {
-                MenuName = "角色管理",
-                PermissionCode = "system:role:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/system/role/index",
-                Component = "system/role/index",
-                MenuIcon = "ri:admin-fill",
-                OrderNum = 99,
-                RouterName = "SystemRole"
-            };
-            entities.Add(role);
+            var role = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: system.Id,
+                menuName: "角色管理",
+                menuType: MenuTypeEnum.Menu,
+                router: "/system/role/index",
+                component: "system/role/index",
+                routerName: "SystemRole",
+                permissionCode: "system:role:list",
+                menuIcon: "ri:admin-fill",
+                orderNum: 99);
 
             foreach (var (name, code) in new[]
             {
@@ -159,28 +161,22 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
                 ("角色删除", "system:role:remove")
             })
             {
-                entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), role.Id)
-                {
-                    MenuName = name,
-                    PermissionCode = code,
-                    MenuType = MenuTypeEnum.Component,
-                    OrderNum = 100
-                });
+                EnsureButtonPermission(existingMenus, toInsert, role.Id, name, code, 100);
             }
 
             // 菜单管理
-            var menu = new MenuAggregateRoot(_guidGenerator.Create(), system.Id)
-            {
-                MenuName = "菜单管理",
-                PermissionCode = "system:menu:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/system/menu/index",
-                Component = "system/menu/index",
-                MenuIcon = "ep:menu",
-                OrderNum = 98,
-                RouterName = "SystemMenu"
-            };
-            entities.Add(menu);
+            var menu = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: system.Id,
+                menuName: "菜单管理",
+                menuType: MenuTypeEnum.Menu,
+                router: "/system/menu/index",
+                component: "system/menu/index",
+                routerName: "SystemMenu",
+                permissionCode: "system:menu:list",
+                menuIcon: "ep:menu",
+                orderNum: 98);
 
             foreach (var (name, code) in new[]
             {
@@ -190,28 +186,22 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
                 ("菜单删除", "system:menu:remove")
             })
             {
-                entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), menu.Id)
-                {
-                    MenuName = name,
-                    PermissionCode = code,
-                    MenuType = MenuTypeEnum.Component,
-                    OrderNum = 100
-                });
+                EnsureButtonPermission(existingMenus, toInsert, menu.Id, name, code, 100);
             }
 
             // 部门管理
-            var dept = new MenuAggregateRoot(_guidGenerator.Create(), system.Id)
-            {
-                MenuName = "部门管理",
-                PermissionCode = "system:dept:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/system/dept/index",
-                Component = "system/dept/index",
-                MenuIcon = "ri:git-branch-line",
-                OrderNum = 97,
-                RouterName = "SystemDept"
-            };
-            entities.Add(dept);
+            var dept = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: system.Id,
+                menuName: "部门管理",
+                menuType: MenuTypeEnum.Menu,
+                router: "/system/dept/index",
+                component: "system/dept/index",
+                routerName: "SystemDept",
+                permissionCode: "system:dept:list",
+                menuIcon: "ri:git-branch-line",
+                orderNum: 97);
 
             foreach (var (name, code) in new[]
             {
@@ -221,31 +211,143 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
                 ("部门删除", "system:dept:remove")
             })
             {
-                entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), dept.Id)
-                {
-                    MenuName = name,
-                    PermissionCode = code,
-                    MenuType = MenuTypeEnum.Component,
-                    OrderNum = 100
-                });
+                EnsureButtonPermission(existingMenus, toInsert, dept.Id, name, code, 100);
             }
 
             // 操作审计日志
-            var audit = new MenuAggregateRoot(_guidGenerator.Create(), system.Id)
-            {
-                MenuName = "操作日志",
-                PermissionCode = "monitor:operlog:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/system/audit/index",
-                Component = "system/audit/index",
-                MenuIcon = "ri:history-fill",
-                OrderNum = 96,
-                RouterName = "Audit"
-            };
-            entities.Add(audit);
+            EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: system.Id,
+                menuName: "操作日志",
+                menuType: MenuTypeEnum.Menu,
+                router: "/system/audit/index",
+                component: "system/audit/index",
+                routerName: "Audit",
+                permissionCode: "monitor:operlog:list",
+                menuIcon: "ri:history-fill",
+                orderNum: 96);
+        }
 
-            ApplyDefaults(entities);
-            return entities;
+        private MenuAggregateRoot EnsureMenuNode(
+            List<MenuAggregateRoot> existingMenus,
+            List<MenuAggregateRoot> toInsert,
+            Guid parentId,
+            string menuName,
+            MenuTypeEnum menuType,
+            string router,
+            string? component,
+            string? routerName,
+            string? permissionCode,
+            string? menuIcon,
+            int orderNum)
+        {
+            var found = existingMenus.FirstOrDefault(m =>
+                !string.IsNullOrWhiteSpace(m.Router) &&
+                string.Equals(m.Router, router, StringComparison.OrdinalIgnoreCase));
+
+            if (found == null && !string.IsNullOrWhiteSpace(permissionCode))
+            {
+                found = existingMenus.FirstOrDefault(m =>
+                    !string.IsNullOrWhiteSpace(m.PermissionCode) &&
+                    string.Equals(m.PermissionCode, permissionCode, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (found == null)
+            {
+                found = existingMenus.FirstOrDefault(m =>
+                    m.ParentId == parentId &&
+                    m.MenuType == menuType &&
+                    string.Equals(m.MenuName, menuName, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (found != null)
+            {
+                return found;
+            }
+
+            var created = new MenuAggregateRoot(_guidGenerator.Create(), parentId)
+            {
+                MenuName = menuName,
+                MenuType = menuType,
+                Router = router,
+                Component = component,
+                RouterName = routerName,
+                PermissionCode = permissionCode,
+                MenuIcon = menuIcon,
+                OrderNum = orderNum
+            };
+
+            existingMenus.Add(created);
+            toInsert.Add(created);
+            return created;
+        }
+
+        private void EnsureButtonPermission(
+            List<MenuAggregateRoot> existingMenus,
+            List<MenuAggregateRoot> toInsert,
+            Guid parentId,
+            string menuName,
+            string permissionCode,
+            int orderNum)
+        {
+            var exists = existingMenus.Any(m =>
+                !string.IsNullOrWhiteSpace(m.PermissionCode) &&
+                string.Equals(m.PermissionCode, permissionCode, StringComparison.OrdinalIgnoreCase));
+
+            if (exists)
+            {
+                return;
+            }
+
+            var created = new MenuAggregateRoot(_guidGenerator.Create(), parentId)
+            {
+                MenuName = menuName,
+                PermissionCode = permissionCode,
+                MenuType = MenuTypeEnum.Component,
+                OrderNum = orderNum
+            };
+
+            existingMenus.Add(created);
+            toInsert.Add(created);
+        }
+
+        private async Task EnsureAdminRoleMenusAsync(List<MenuAggregateRoot> allPureMenus)
+        {
+            var db = _repository._Db;
+            if (!db.DbMaintenance.IsAnyTable("Role", false) ||
+                !db.DbMaintenance.IsAnyTable("RoleMenu", false))
+            {
+                return;
+            }
+
+            var adminRole = await db.Queryable<RoleAggregateRoot>()
+                .Where(r => !r.IsDeleted && r.RoleCode == UserConst.AdminRolesCode)
+                .FirstAsync();
+
+            if (adminRole == null)
+            {
+                return;
+            }
+
+            var existingMenuIds = (await db.Queryable<RoleMenuEntity>()
+                .Where(rm => rm.RoleId == adminRole.Id)
+                .Select(rm => rm.MenuId)
+                .ToListAsync()).ToHashSet();
+
+            var missingLinks = allPureMenus
+                .Where(m => !existingMenuIds.Contains(m.Id))
+                .Select(m => new RoleMenuEntity
+                {
+                    RoleId = adminRole.Id,
+                    MenuId = m.Id
+                })
+                .ToList();
+
+            if (missingLinks.Count > 0)
+            {
+                await db.Insertable(missingLinks).ExecuteCommandAsync();
+            }
         }
 
         private static void ApplyDefaults(List<MenuAggregateRoot> entities)

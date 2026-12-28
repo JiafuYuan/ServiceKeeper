@@ -12,7 +12,8 @@ namespace Yi.Abp.Domain.Shared.Consts
         public const string ServiceRemove = "keeper:service:remove";
         public const string ServiceControl = "keeper:service:control";
 
-        // M2 预留：配置文件在线编辑与回滚
+        // M2：配置文件在线编辑与回滚
+        public const string ConfigRead = "keeper:config:read";
         public const string ConfigList = "keeper:config:list";
         public const string ConfigEdit = "keeper:config:edit";
         public const string ConfigRollback = "keeper:config:rollback";
@@ -23,7 +24,8 @@ namespace Yi.Abp.Domain.Shared.Consts
         public const string UpgradeExecute = "keeper:upgrade:execute";
         public const string UpgradeRollback = "keeper:upgrade:rollback";
 
-        // M4 预留：运行监控与日志审计
+        // M2 / M4：运行监控与日志审计
+        public const string MonitorView = "keeper:monitor:view";
         public const string MonitorList = "keeper:monitor:list";
         public const string MonitorEdit = "keeper:monitor:edit";
         public const string MonitorExport = "keeper:monitor:export";
