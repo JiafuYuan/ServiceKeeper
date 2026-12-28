@@ -20,9 +20,9 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
 
         public async Task SeedAsync(DataSeedContext context)
         {
-            if (!await _repository.IsAnyAsync(x => x.MenuName == "端口转发" && x.MenuSource == MenuSourceEnum.Pure))
+            if (!await _repository.IsAnyAsync(x => x.MenuName == "服务托管" && x.MenuSource == MenuSourceEnum.Pure))
             {
-                await _repository.InsertManyAsync(GetPortProxyMenus());
+                await _repository.InsertManyAsync(GetServiceKeeperMenus());
             }
 
             if (!await _repository.IsAnyAsync(x => x.MenuName == "系统管理" && x.MenuSource == MenuSourceEnum.Pure))
@@ -31,87 +31,61 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
             }
         }
 
-        private List<MenuAggregateRoot> GetPortProxyMenus()
+        private List<MenuAggregateRoot> GetServiceKeeperMenus()
         {
             var entities = new List<MenuAggregateRoot>();
 
-            var portProxyRoot = new MenuAggregateRoot(_guidGenerator.Create(), Guid.Empty)
+            var keeperRoot = new MenuAggregateRoot(_guidGenerator.Create(), Guid.Empty)
             {
-                MenuName = "端口转发",
+                MenuName = "服务托管",
                 MenuType = MenuTypeEnum.Catalogue,
-                Router = "/portproxy",
-                MenuIcon = "ri:route-line",
+                Router = "/keeper",
+                MenuIcon = "ri:server-line",
                 OrderNum = 10
             };
-            entities.Add(portProxyRoot);
+            entities.Add(keeperRoot);
 
-            var rulesMenu = new MenuAggregateRoot(_guidGenerator.Create(), portProxyRoot.Id)
+            var servicesMenu = new MenuAggregateRoot(_guidGenerator.Create(), keeperRoot.Id)
             {
-                MenuName = "转发规则管理",
-                PermissionCode = "portproxy:rule:list",
+                MenuName = "服务管理",
+                PermissionCode = "keeper:service:list",
                 MenuType = MenuTypeEnum.Menu,
-                Router = "/portproxy/rules/index",
-                Component = "portproxy/rules/index",
-                RouterName = "PortProxyRules",
-                MenuIcon = "ri:arrow-left-right-line",
+                Router = "/keeper/services",
+                Component = "keeper/services/index",
+                RouterName = "KeeperServices",
+                MenuIcon = "ri:apps-2-line",
                 OrderNum = 1
             };
-            entities.Add(rulesMenu);
+            entities.Add(servicesMenu);
 
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), rulesMenu.Id)
+            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
             {
-                MenuName = "规则新增",
-                PermissionCode = "portproxy:rule:add",
+                MenuName = "服务新增",
+                PermissionCode = "keeper:service:add",
                 MenuType = MenuTypeEnum.Component,
                 OrderNum = 100
             });
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), rulesMenu.Id)
+            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
             {
-                MenuName = "规则修改",
-                PermissionCode = "portproxy:rule:edit",
+                MenuName = "服务修改",
+                PermissionCode = "keeper:service:edit",
                 MenuType = MenuTypeEnum.Component,
                 OrderNum = 99
             });
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), rulesMenu.Id)
+            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
             {
-                MenuName = "规则删除",
-                PermissionCode = "portproxy:rule:remove",
+                MenuName = "服务删除",
+                PermissionCode = "keeper:service:remove",
                 MenuType = MenuTypeEnum.Component,
                 OrderNum = 98
             });
-            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), rulesMenu.Id)
+            entities.Add(new MenuAggregateRoot(_guidGenerator.Create(), servicesMenu.Id)
             {
-                MenuName = "规则同步",
-                PermissionCode = "portproxy:rule:sync",
+                MenuName = "服务控制",
+                PermissionCode = "keeper:service:control",
                 MenuType = MenuTypeEnum.Component,
                 OrderNum = 97
             });
-
-            var liveMenu = new MenuAggregateRoot(_guidGenerator.Create(), portProxyRoot.Id)
-            {
-                MenuName = "系统实时转发",
-                PermissionCode = "portproxy:live:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/portproxy/live/index",
-                Component = "portproxy/live/index",
-                RouterName = "PortProxyLive",
-                MenuIcon = "ri:terminal-box-line",
-                OrderNum = 2
-            };
-            entities.Add(liveMenu);
-
-            var logsMenu = new MenuAggregateRoot(_guidGenerator.Create(), portProxyRoot.Id)
-            {
-                MenuName = "转发执行日志",
-                PermissionCode = "portproxy:log:list",
-                MenuType = MenuTypeEnum.Menu,
-                Router = "/portproxy/logs/index",
-                Component = "portproxy/logs/index",
-                RouterName = "PortProxyLogs",
-                MenuIcon = "ri:file-list-3-line",
-                OrderNum = 3
-            };
-            entities.Add(logsMenu);
 
             ApplyDefaults(entities);
             return entities;

@@ -21,7 +21,7 @@ namespace Yi.Framework.Core.Helper
 
         private static RSA GetRSA(string fileName)
         {
-            string rootPath = Directory.GetCurrentDirectory();
+            string rootPath = AppContext.BaseDirectory;
             string filePath = Path.Combine(rootPath, fileName);
             if (!File.Exists(filePath))
                 throw new Exception("文件不存在");

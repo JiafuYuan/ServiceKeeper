@@ -89,6 +89,11 @@ namespace Yi.Framework.SqlSugarCore
             // 创建SqlSugar客户端实例
             SqlSugarClient = new SqlSugarClient(connectionConfig);
 
+            if (connectionConfig.DbType == DbType.Sqlite)
+            {
+                SqliteConnectionStringHelper.AttachBusyTimeoutOnOpen(SqlSugarClient);
+            }
+
             // 配置数据库AOP
             ConfigureDbAop(SqlSugarClient);
         }
@@ -170,6 +175,11 @@ namespace Yi.Framework.SqlSugarCore
 
             // 应用额外配置
             configAction?.Invoke(connectionConfig);
+
+            if (connectionConfig.DbType == DbType.Sqlite)
+            {
+                SqliteConnectionStringHelper.ConfigureSqliteConnectionConfig(connectionConfig);
+            }
 
             return connectionConfig;
         }
@@ -257,7 +267,7 @@ namespace Yi.Framework.SqlSugarCore
         /// </summary>
         public virtual void BackupDataBase()
         {
-            const string backupDirectory = "database_backup";
+            var backupDirectory = Path.Combine(AppContext.BaseDirectory, "database_backup");
             var fileName = $"{DateTime.Now:yyyyMMdd_HHmmss}_{SqlSugarClient.Ado.Connection.Database}";
             
             Directory.CreateDirectory(backupDirectory);
@@ -271,9 +281,13 @@ namespace Yi.Framework.SqlSugarCore
                     break;
 
                 case DbType.Sqlite:
+                    var sqliteBackupPath = SqliteConnectionStringHelper.BuildBackupFilePath(
+                        SqlSugarClient.Ado.Connection.Database,
+                        AppContext.BaseDirectory);
+                    Directory.CreateDirectory(Path.GetDirectoryName(sqliteBackupPath)!);
                     SqlSugarClient.DbMaintenance.BackupDataBase(
-                        null, 
-                        $"{fileName}.db");
+                        null,
+                        sqliteBackupPath);
                     break;
 
                 case DbType.SqlServer:

@@ -49,6 +49,19 @@ namespace Yi.Framework.SqlSugarCore
             var dbConnOptions = new DbConnOptions();
             section.Bind(dbConnOptions);
 
+            if (dbConnOptions.DbType == DbType.Sqlite && !string.IsNullOrWhiteSpace(dbConnOptions.Url))
+            {
+                var normalizedUrl = SqliteConnectionStringHelper.NormalizeAndEnsureDirectory(dbConnOptions.Url);
+                dbConnOptions.Url = normalizedUrl;
+                PostConfigure<DbConnOptions>(options =>
+                {
+                    if (options.DbType == DbType.Sqlite && !string.IsNullOrWhiteSpace(options.Url))
+                    {
+                        options.Url = SqliteConnectionStringHelper.NormalizeAndEnsureDirectory(options.Url);
+                    }
+                });
+            }
+
             // 配置默认连接字符串
             Configure<AbpDbConnectionOptions>(options => 
             { 
@@ -138,7 +151,17 @@ namespace Yi.Framework.SqlSugarCore
             // 初始化数据库
             if (options.EnabledCodeFirst)
             {
-                await InitializeDatabase(serviceProvider);
+                await InitializeDatabase(serviceProvider, options);
+            }
+            else
+            {
+                var db = serviceProvider.GetRequiredService<ISqlSugarDbContext>().SqlSugarClient;
+                if (options.DbType == DbType.Sqlite)
+                {
+                    SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(db);
+                }
+
+                await RunAfterDatabaseInitializedMigrationsAsync(serviceProvider, db, codeFirstExecuted: false);
             }
 
             // 初始化种子数据
@@ -164,13 +187,19 @@ namespace Yi.Framework.SqlSugarCore
             logger.LogInformation(logMessage);
         }
 
-        private async Task InitializeDatabase(IServiceProvider serviceProvider)
+        private async Task InitializeDatabase(IServiceProvider serviceProvider, DbConnOptions options)
         {
             var moduleContainer = serviceProvider.GetRequiredService<IModuleContainer>();
             var db = serviceProvider.GetRequiredService<ISqlSugarDbContext>().SqlSugarClient;
 
             // 创建数据库
             db.DbMaintenance.CreateDatabase();
+
+            // SQLite 启用 WAL 日志模式与忙等待超时
+            if (options.DbType == DbType.Sqlite)
+            {
+                SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(db);
+            }
 
             // 获取需要创建表的实体类型
             var entityTypes = moduleContainer.Modules
@@ -182,7 +211,37 @@ namespace Yi.Framework.SqlSugarCore
 
             if (entityTypes.Any())
             {
-                db.CopyNew().CodeFirst.InitTables(entityTypes.ToArray());
+                var codeFirstDb = db.CopyNew();
+                if (options.DbType == DbType.Sqlite)
+                {
+                    SqliteConnectionStringHelper.AttachBusyTimeoutOnOpen(codeFirstDb);
+                    SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(codeFirstDb);
+                }
+
+                var migrations = serviceProvider.GetServices<ISqlSugarSchemaMigration>().ToList();
+                foreach (var migration in migrations)
+                {
+                    await migration.BeforeInitTablesAsync(codeFirstDb);
+                }
+
+                codeFirstDb.CodeFirst.InitTables(entityTypes.ToArray());
+
+                foreach (var migration in migrations)
+                {
+                    await migration.AfterDatabaseInitializedAsync(codeFirstDb, codeFirstExecuted: true);
+                }
+            }
+        }
+
+        private static async Task RunAfterDatabaseInitializedMigrationsAsync(
+            IServiceProvider serviceProvider,
+            ISqlSugarClient db,
+            bool codeFirstExecuted)
+        {
+            var migrations = serviceProvider.GetServices<ISqlSugarSchemaMigration>().ToList();
+            foreach (var migration in migrations)
+            {
+                await migration.AfterDatabaseInitializedAsync(db, codeFirstExecuted);
             }
         }
 

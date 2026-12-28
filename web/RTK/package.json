@@ -7,6 +7,8 @@
     "dev": "vite",
     "serve": "pnpm dev",
     "build": "rimraf dist && vite build && generate-version-file",
+    "sync:wwwroot": "node scripts/sync-wwwroot.mjs",
+    "build:wwwroot": "pnpm build && pnpm sync:wwwroot",
     "build:staging": "rimraf dist && vite build --mode staging",
     "report": "rimraf dist && vite build",
     "preview": "vite preview",
