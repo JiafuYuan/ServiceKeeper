@@ -30,6 +30,7 @@ public class ManagedServiceAppServiceTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly SqlSugarClient _db;
+    private readonly ServiceMonitorStore _monitorStore;
     private readonly ManagedServiceAppService _service;
 
     public ManagedServiceAppServiceTests()
@@ -79,12 +80,16 @@ public class ManagedServiceAppServiceTests : IDisposable
         var provider = new TestSugarDbContextProvider(dbContext);
         var repository = new SqlSugarRepository<ManagedServiceEntity, Guid>(provider);
 
+        var options = Options.Create(new ServiceKeeperOptions());
+        _monitorStore = new ServiceMonitorStore();
         _service = new ManagedServiceAppService(
             repository,
             new NoOpNssmExecutor(),
             new SimpleGuidGenerator(),
             new TestCurrentUser(),
-            Options.Create(new ServiceKeeperOptions()));
+            options,
+            new PathGuard(options),
+            _monitorStore);
     }
 
     public void Dispose()
@@ -309,6 +314,35 @@ public class ManagedServiceAppServiceTests : IDisposable
     {
         await Assert.ThrowsAsync<UserFriendlyException>(() =>
             _service.CreateAsync(BuildValidInput("PathCheckSvc", workDir, exePath, stdoutLog, stderrLog)));
+    }
+
+    [Fact]
+    public async Task CreateAndUpdate_RejectsExternalLogPathOutsideWorkDirAndAllowedRoots()
+    {
+        await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            _service.CreateAsync(BuildValidInput("ExtLogSvc", stdoutLog: @"C:\Windows\win.ini")));
+
+        var created = await _service.CreateAsync(BuildValidInput("ValidLogSvc"));
+        await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            _service.UpdateAsync(created.Id, BuildValidInput("ValidLogSvc", stderrLog: @"C:\Windows\win.ini")));
+    }
+
+    [Fact]
+    public async Task DeleteAsync_ImmediatelyRemovesSnapshotFromMonitorStore()
+    {
+        var created = await _service.CreateAsync(BuildValidInput("DeleteSnapSvc"));
+        _monitorStore.UpsertSnapshot(new ServiceMonitorSnapshot
+        {
+            ServiceId = created.Id,
+            ServiceName = created.ServiceName,
+            Status = ServiceStatusEnum.NotInstalled
+        });
+
+        Assert.NotNull(_monitorStore.GetSnapshot(created.Id));
+
+        await _service.DeleteAsync(created.Id);
+
+        Assert.Null(_monitorStore.GetSnapshot(created.Id));
     }
 
     private sealed class TestSqlSugarDbContext : ISqlSugarDbContext

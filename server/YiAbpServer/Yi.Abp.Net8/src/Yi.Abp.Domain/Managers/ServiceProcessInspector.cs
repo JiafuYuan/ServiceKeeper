@@ -153,41 +153,81 @@ namespace Yi.Abp.Domain.Managers
 
         private static void EnrichProcessMetrics(ServiceProcessSnapshot snapshot, int pid)
         {
+            Process process;
             try
             {
-                using var process = Process.GetProcessById(pid);
-                snapshot.IsProcessAlive = !process.HasExited;
-
-                try
-                {
-                    snapshot.WorkingSetMb = Math.Round(process.WorkingSet64 / (1024.0 * 1024.0), 2);
-                }
-                catch
-                {
-                    // 无权读取内存或进程瞬时退出
-                }
-
-                try
-                {
-                    snapshot.ProcessStartTime = process.StartTime;
-                }
-                catch
-                {
-                    // 非管理员查询高权限进程 StartTime 可能触发 Win32Exception，静默降级
-                }
+                process = Process.GetProcessById(pid);
             }
             catch (ArgumentException)
             {
                 snapshot.IsProcessAlive = false;
+                return;
+            }
+            catch (InvalidOperationException)
+            {
+                snapshot.IsProcessAlive = false;
+                return;
+            }
+            catch (Win32Exception)
+            {
+                snapshot.IsProcessAlive = snapshot.ScmStatus == ServiceStatusEnum.Running;
+                return;
+            }
+
+            using (process)
+            {
+                EnrichProcessMetricsCore(
+                    snapshot,
+                    () => process.HasExited,
+                    () => process.WorkingSet64,
+                    () => process.StartTime);
+            }
+        }
+
+        internal static void EnrichProcessMetricsCore(
+            ServiceProcessSnapshot snapshot,
+            Func<bool> getHasExited,
+            Func<long> getWorkingSet64,
+            Func<DateTime> getStartTime)
+        {
+            try
+            {
+                snapshot.IsProcessAlive = !getHasExited();
+            }
+            catch (Win32Exception)
+            {
+                // 非管理员探测高权限进程 HasExited 可能被拒：若 SCM 报告为 Running 且有 PID，按存活降级处理
+                snapshot.IsProcessAlive = snapshot.ScmStatus == ServiceStatusEnum.Running;
             }
             catch (InvalidOperationException)
             {
                 snapshot.IsProcessAlive = false;
             }
-            catch (Win32Exception)
+            catch (NotSupportedException)
             {
-                // 进程可能存在但无权限访问详情：若 SCM 报告为 Running 且有 PID，按存活处理
                 snapshot.IsProcessAlive = snapshot.ScmStatus == ServiceStatusEnum.Running;
+            }
+            catch
+            {
+                snapshot.IsProcessAlive = snapshot.ScmStatus == ServiceStatusEnum.Running;
+            }
+
+            try
+            {
+                snapshot.WorkingSetMb = Math.Round(getWorkingSet64() / (1024.0 * 1024.0), 2);
+            }
+            catch
+            {
+                // 无权读取内存或进程瞬时退出，优雅降级
+            }
+
+            try
+            {
+                snapshot.ProcessStartTime = getStartTime();
+            }
+            catch
+            {
+                // 非管理员查询高权限进程 StartTime 可能触发 Win32Exception，静默降级
             }
         }
 

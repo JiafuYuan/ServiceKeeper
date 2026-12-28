@@ -394,6 +394,28 @@ namespace Yi.Abp.Domain.Managers
 
             content ??= string.Empty;
 
+            // 保持原文件编码（默认无 BOM UTF-8），并先校验编码后字节数 <= 2 MB，再执行 JSON 校验
+            var existingExists = File.Exists(resolved.FullPath);
+            var targetEncodingName = "UTF-8";
+            if (existingExists)
+            {
+                targetEncodingName = await DetectExistingFileEncodingAsync(resolved.FullPath, cancellationToken);
+            }
+
+            var encodedByteCount = GetEncodedByteCount(content, targetEncodingName);
+            if (encodedByteCount > MaxFileSizeBytes)
+            {
+                throw new UserFriendlyException(
+                    $"保存内容大小（{FormatSize(encodedByteCount)}）超过 2 MB 上限，已拒绝写入。");
+            }
+
+            var encodedBytes = EncodeTextBytes(content, targetEncodingName);
+            if (encodedBytes.Length > MaxFileSizeBytes)
+            {
+                throw new UserFriendlyException(
+                    $"保存内容大小（{FormatSize(encodedBytes.Length)}）超过 2 MB 上限，已拒绝写入。");
+            }
+
             // .json 文件强制校验语法，失败绝不破坏原文件或创建垃圾备份
             if (fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             {
@@ -407,21 +429,6 @@ namespace Yi.Abp.Domain.Managers
                 }
             }
 
-            // 保持原文件编码（默认无 BOM UTF-8）
-            var existingExists = File.Exists(resolved.FullPath);
-            var targetEncodingName = "UTF-8";
-            if (existingExists)
-            {
-                targetEncodingName = await DetectExistingFileEncodingAsync(resolved.FullPath, cancellationToken);
-            }
-
-            var encodedBytes = EncodeTextBytes(content, targetEncodingName);
-            if (encodedBytes.Length > MaxFileSizeBytes)
-            {
-                throw new UserFriendlyException(
-                    $"保存内容大小（{FormatSize(encodedBytes.Length)}）超过 2 MB 上限，已拒绝写入。");
-            }
-
             var parentDir = Path.GetDirectoryName(resolved.FullPath);
             if (string.IsNullOrWhiteSpace(parentDir))
             {
@@ -430,14 +437,18 @@ namespace Yi.Abp.Domain.Managers
 
             Directory.CreateDirectory(parentDir);
 
-            // 若原文件存在，先在同目录生成时间戳 .bak 备份（防止同秒覆写）
+            // 若原文件存在，先在同目录通过 FileMode.CreateNew 原子占位生成时间戳 .bak 备份（防同毫秒并发撞名）
             string? backupRelativePath = null;
+            string? createdBackupFullPath = null;
             if (existingExists)
             {
-                var backupFullPath = AllocateUniqueBackupPath(parentDir, fileName);
                 try
                 {
-                    await CopyFileSharedReadAsync(resolved.FullPath, backupFullPath, cancellationToken);
+                    createdBackupFullPath = await CreateUniqueBackupAsync(
+                        resolved.FullPath,
+                        parentDir,
+                        fileName,
+                        cancellationToken);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -445,7 +456,7 @@ namespace Yi.Abp.Domain.Managers
                 }
 
                 var parentRel = GetParentRelativePath(resolved.RelativePath);
-                backupRelativePath = CombineRelativePath(parentRel, Path.GetFileName(backupFullPath));
+                backupRelativePath = CombineRelativePath(parentRel, Path.GetFileName(createdBackupFullPath));
             }
 
             // 原子安全写入：先写同目录临时文件并刷盘，再原子替换目标文件
@@ -482,7 +493,12 @@ namespace Yi.Abp.Domain.Managers
             }
             catch (Exception ex) when (ex is not UserFriendlyException)
             {
-                TryDeleteTempFile(tempFullPath);
+                TryDeleteFile(tempFullPath);
+                if (!string.IsNullOrWhiteSpace(createdBackupFullPath))
+                {
+                    TryDeleteFile(createdBackupFullPath);
+                }
+
                 throw new UserFriendlyException($"保存配置文件失败：{ex.Message}");
             }
 
@@ -545,8 +561,15 @@ namespace Yi.Abp.Domain.Managers
                 return false;
             }
 
-            // 外部符号链接不可编辑
-            if ((file.Attributes & FileAttributes.ReparsePoint) != 0)
+            // 外部符号链接不可编辑；读取 Attributes 包裹异常防止并发删除/权限受限导致崩溃
+            try
+            {
+                if ((file.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
+            }
+            catch
             {
                 return false;
             }
@@ -623,6 +646,16 @@ namespace Yi.Abp.Domain.Managers
                 var gbk = Encoding.GetEncoding(936);
                 return (gbk.GetString(bytes), "GBK");
             }
+        }
+
+        private static int GetEncodedByteCount(string content, string encodingName)
+        {
+            return encodingName switch
+            {
+                "UTF-8 BOM" => Utf8WithBom.GetPreamble().Length + StrictUtf8NoBom.GetByteCount(content),
+                "GBK" => Encoding.GetEncoding(936).GetByteCount(content),
+                _ => StrictUtf8NoBom.GetByteCount(content)
+            };
         }
 
         private static byte[] EncodeTextBytes(string content, string encodingName)
@@ -734,54 +767,74 @@ namespace Yi.Abp.Domain.Managers
                 .ToList();
         }
 
-        private static string AllocateUniqueBackupPath(string parentDir, string fileName)
+        private static async Task<string> CreateUniqueBackupAsync(
+            string sourcePath,
+            string parentDir,
+            string fileName,
+            CancellationToken cancellationToken)
         {
             var now = DateTime.Now;
-            var candidate = Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss}.bak");
-            if (!File.Exists(candidate))
-            {
-                return candidate;
-            }
+            var candidates = EnumerateBackupCandidatePaths(parentDir, fileName, now);
 
-            candidate = Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss_fff}.bak");
-            if (!File.Exists(candidate))
+            foreach (var candidate in candidates)
             {
-                return candidate;
-            }
-
-            for (var seq = 1; seq <= 1000; seq++)
-            {
-                candidate = Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss_fff}_{seq}.bak");
-                if (!File.Exists(candidate))
+                FileStream? dest = null;
+                try
                 {
+                    dest = new FileStream(
+                        candidate,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None);
+                }
+                catch (IOException) when (File.Exists(candidate))
+                {
+                    // 同毫秒并发或同名备份已存在，顺延下一个候选名
+                    continue;
+                }
+
+                try
+                {
+                    await using (dest)
+                    await using (var source = new FileStream(
+                        sourcePath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        await source.CopyToAsync(dest, cancellationToken);
+                        await dest.FlushAsync(cancellationToken);
+                    }
+
                     return candidate;
+                }
+                catch
+                {
+                    TryDeleteFile(candidate);
+                    throw;
                 }
             }
 
-            return Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}.bak");
+            throw new IOException("无法分配唯一的配置文件备份路径。");
         }
 
-        private static async Task CopyFileSharedReadAsync(
-            string sourcePath,
-            string destinationPath,
-            CancellationToken cancellationToken)
+        private static IEnumerable<string> EnumerateBackupCandidatePaths(string parentDir, string fileName, DateTime now)
         {
-            await using var source = new FileStream(
-                sourcePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
-            await using var dest = new FileStream(
-                destinationPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None);
+            yield return Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss}.bak");
+            yield return Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss_fff}.bak");
 
-            await source.CopyToAsync(dest, cancellationToken);
-            await dest.FlushAsync(cancellationToken);
+            for (var seq = 1; seq <= 1000; seq++)
+            {
+                yield return Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss_fff}_{seq}.bak");
+            }
+
+            for (var retry = 0; retry < 16; retry++)
+            {
+                yield return Path.Combine(parentDir, $"{fileName}.{now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}.bak");
+            }
         }
 
-        private static void TryDeleteTempFile(string path)
+        private static void TryDeleteFile(string path)
         {
             try
             {
@@ -792,7 +845,7 @@ namespace Yi.Abp.Domain.Managers
             }
             catch
             {
-                // 忽略临时文件清理异常
+                // 忽略临时或失败备份文件清理异常
             }
         }
 

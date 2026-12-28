@@ -40,19 +40,25 @@ namespace Yi.Abp.Application.Services
         private readonly IGuidGenerator _guidGenerator;
         private readonly ICurrentUser _currentUser;
         private readonly ServiceKeeperOptions _options;
+        private readonly IPathGuard _pathGuard;
+        private readonly IServiceMonitorStore _monitorStore;
 
         public ManagedServiceAppService(
             ISqlSugarRepository<ManagedServiceEntity, Guid> repository,
             INssmExecutor nssmExecutor,
             IGuidGenerator guidGenerator,
             ICurrentUser currentUser,
-            IOptions<ServiceKeeperOptions> options)
+            IOptions<ServiceKeeperOptions> options,
+            IPathGuard pathGuard,
+            IServiceMonitorStore monitorStore)
         {
             _repository = repository;
             _nssmExecutor = nssmExecutor;
             _guidGenerator = guidGenerator;
             _currentUser = currentUser;
             _options = options.Value;
+            _pathGuard = pathGuard;
+            _monitorStore = monitorStore;
         }
 
         [HttpGet]
@@ -98,6 +104,8 @@ namespace Yi.Abp.Application.Services
 
             var normalizedName = ManagedServiceEntity.NormalizeServiceName(serviceName);
             var workDir = input.WorkDirectory.Trim();
+            _ = _pathGuard.ResolveAndGuardLogPath(workDir, input.StdoutLogPath, "stdout.log");
+            _ = _pathGuard.ResolveAndGuardLogPath(workDir, input.StderrLogPath, "stderr.log");
             var stdoutPath = ResolveDefaultLogPath(input.StdoutLogPath, workDir, "stdout.log");
             var stderrPath = ResolveDefaultLogPath(input.StderrLogPath, workDir, "stderr.log");
             var preserveJson = NormalizePreservePatternsJson(input.PreservePatterns, input.PreservePatternsJson);
@@ -170,6 +178,8 @@ namespace Yi.Abp.Application.Services
             }
 
             var workDir = input.WorkDirectory.Trim();
+            _ = _pathGuard.ResolveAndGuardLogPath(workDir, input.StdoutLogPath, "stdout.log");
+            _ = _pathGuard.ResolveAndGuardLogPath(workDir, input.StderrLogPath, "stderr.log");
             entity.DisplayName = input.DisplayName.Trim();
             entity.Description = string.IsNullOrWhiteSpace(input.Description) ? null : input.Description.Trim();
             entity.WorkDirectory = workDir;
@@ -237,6 +247,7 @@ namespace Yi.Abp.Application.Services
             entity.LastModificationTime = DateTime.Now;
             entity.LastModifierId = _currentUser.Id;
             await _repository.UpdateAsync(entity);
+            _monitorStore.RemoveSnapshot(id);
         }
 
         [HttpGet("nssm-info")]

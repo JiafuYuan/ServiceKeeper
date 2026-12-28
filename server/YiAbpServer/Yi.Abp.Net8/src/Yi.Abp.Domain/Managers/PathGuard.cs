@@ -1,5 +1,8 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Volo.Abp;
 using Volo.Abp.DependencyInjection;
+using Yi.Abp.Domain.Shared.Options;
 
 namespace Yi.Abp.Domain.Managers
 {
@@ -9,8 +12,8 @@ namespace Yi.Abp.Domain.Managers
         string RelativePath);
 
     /// <summary>
-    /// 路径沙箱防穿越护栏：将配置浏览、读取、编辑、备份操作严格锁定在目标服务 WorkDirectory 内，
-    /// 并防范符号链接 / NTFS Junction (ReparsePoint) 逃逸。
+    /// 路径沙箱防穿越护栏：将配置浏览、读取、编辑、备份与日志读取操作严格锁定在受信任根目录内，
+    /// 并防范符号链接 / NTFS Junction (ReparsePoint)、Windows 保留设备名、段尾点空格与 NTFS ADS 逃逸。
     /// </summary>
     public interface IPathGuard
     {
@@ -40,9 +43,14 @@ namespace Yi.Abp.Domain.Managers
         bool IsPathWithinRoot(string candidatePath, string rootDirectory, bool allowEqual = true);
 
         /// <summary>
-        /// 校验日志文件路径（防范非法路径字符、路径穿越与符号链接逃逸）
+        /// 校验日志文件路径（默认严格锁定在 WorkDirectory 内，仅放行显式配置的 AllowedLogRoots 白名单内路径，
+        /// 并逐级校验 ReparsePoint / Junction / 保留设备名 / 段尾点空格 / NTFS ADS）
         /// </summary>
-        string ResolveAndGuardLogPath(string workDirectory, string? configuredLogPath, string defaultFileName);
+        string ResolveAndGuardLogPath(
+            string workDirectory,
+            string? configuredLogPath,
+            string defaultFileName,
+            IEnumerable<string>? allowedLogRoots = null);
     }
 
     public class PathGuard : IPathGuard, ITransientDependency
@@ -53,6 +61,31 @@ namespace Yi.Abp.Domain.Managers
                 .Concat(['"'])
                 .Distinct()
                 .ToArray();
+
+        private static readonly HashSet<string> WindowsReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
+        private readonly IReadOnlyList<string> _configuredAllowedLogRoots;
+
+        public PathGuard()
+            : this((IEnumerable<string>?)null)
+        {
+        }
+
+        [ActivatorUtilitiesConstructor]
+        public PathGuard(IOptions<ServiceKeeperOptions> options)
+            : this(options?.Value?.GetAllowedLogRootPaths())
+        {
+        }
+
+        public PathGuard(IEnumerable<string>? allowedLogRoots)
+        {
+            _configuredAllowedLogRoots = NormalizeAllowedRoots(allowedLogRoots);
+        }
 
         public string ValidateRootDirectory(string workDirectory)
         {
@@ -108,9 +141,22 @@ namespace Yi.Abp.Domain.Managers
             return normalizedCandidate.StartsWith(rootWithSeparator, comparison);
         }
 
-        public string ResolveAndGuardLogPath(string workDirectory, string? configuredLogPath, string defaultFileName)
+        public string ResolveAndGuardLogPath(
+            string workDirectory,
+            string? configuredLogPath,
+            string defaultFileName,
+            IEnumerable<string>? allowedLogRoots = null)
         {
             var normalizedWorkDir = NormalizeDirectoryPath(NssmExecutor.ValidateWorkDirectory(workDirectory));
+
+            if (!string.IsNullOrEmpty(configuredLogPath))
+            {
+                if (configuredLogPath.Any(char.IsControl))
+                {
+                    throw new UserFriendlyException("日志路径不能包含控制字符。");
+                }
+            }
+
             var validatedConfigured = NssmExecutor.ValidatePathField(
                 configuredLogPath,
                 "日志路径",
@@ -120,12 +166,17 @@ namespace Yi.Abp.Domain.Managers
             // 未显式配置或配置为相对路径：严格锁定在 WorkDirectory 内
             if (string.IsNullOrWhiteSpace(validatedConfigured) || !Path.IsPathFullyQualified(validatedConfigured))
             {
+                // 若传入了非空白相对路径，使用原始未去尾随空格的值进行段校验，避免尾随空格被 Trim 吞掉
                 var relPath = string.IsNullOrWhiteSpace(validatedConfigured)
                     ? $"logs/{defaultFileName}"
-                    : validatedConfigured;
+                    : configuredLogPath!.TrimStart();
 
-                // 即使工作目录尚不存在，也先校验相对路径不含穿越与非法字符
                 var segments = ParseAndValidateRelativeSegments(relPath);
+                if (segments.Length == 0)
+                {
+                    throw new UserFriendlyException("日志路径不能为空。");
+                }
+
                 var combined = Path.GetFullPath(Path.Combine(normalizedWorkDir, Path.Combine(segments)));
                 if (!IsPathWithinRoot(combined, normalizedWorkDir, allowEqual: false))
                 {
@@ -134,31 +185,57 @@ namespace Yi.Abp.Domain.Managers
 
                 if (Directory.Exists(normalizedWorkDir))
                 {
-                    var guarded = ResolveInternal(normalizedWorkDir, string.Join('/', segments), allowEmpty: false);
+                    var guarded = ResolveWithinTrustedRoot(normalizedWorkDir, segments, allowEmpty: false);
                     return guarded.FullPath;
                 }
 
                 return combined;
             }
 
-            // 显式配置的绝对日志路径：拒绝 .. 穿越段，并防范符号链接/联接逃逸
-            RejectTraversalSegmentsInAbsolutePath(validatedConfigured, "日志路径");
+            // 显式配置的绝对日志路径：先校验原始路径（拒绝设备命名空间前缀、盘符后 ADS 冒号、.. 穿越段、保留设备名及段尾点/空格）
+            var rawAbsolute = configuredLogPath!.TrimStart();
+            ValidateAbsoluteLogPathRaw(rawAbsolute);
+
             var fullLogPath = Path.GetFullPath(validatedConfigured);
 
-            // 若日志路径位于工作目录内，走严格 WorkDirectory 符号链接护栏
-            if (Directory.Exists(normalizedWorkDir) && IsPathWithinRoot(fullLogPath, normalizedWorkDir, allowEqual: false))
+            // 1. 优先检查是否落在 WorkDirectory 内
+            if (IsPathWithinRoot(fullLogPath, normalizedWorkDir, allowEqual: false))
             {
                 var relToWorkDir = Path.GetRelativePath(normalizedWorkDir, fullLogPath);
-                var guarded = ResolveInternal(normalizedWorkDir, relToWorkDir, allowEmpty: false);
-                return guarded.FullPath;
+                var segments = ParseAndValidateRelativeSegments(relToWorkDir);
+
+                if (Directory.Exists(normalizedWorkDir))
+                {
+                    var guarded = ResolveWithinTrustedRoot(normalizedWorkDir, segments, allowEmpty: false);
+                    return guarded.FullPath;
+                }
+
+                return fullLogPath;
             }
 
-            // 若日志路径位于独立日志目录：校验其父目录与目标文件本身不通过符号链接/联接逃逸出父目录
-            var parentDir = Path.GetDirectoryName(fullLogPath);
-            if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir))
+            // 2. WorkDirectory 之外的绝对路径：仅允许落入显式配置的 AllowedLogRoots 白名单根目录
+            var effectiveAllowedRoots = allowedLogRoots != null
+                ? NormalizeAllowedRoots(allowedLogRoots)
+                : _configuredAllowedLogRoots;
+
+            var matchedAllowedRoot = FindMostSpecificMatchingRoot(fullLogPath, effectiveAllowedRoots);
+            if (string.IsNullOrWhiteSpace(matchedAllowedRoot))
             {
-                var resolvedParent = ResolveCanonicalDirectory(parentDir);
-                EnsurePathChainWithinBoundary(fullLogPath, parentDir, resolvedParent);
+                throw new UserFriendlyException(
+                    "安全拦截：日志路径位于服务工作目录之外，且未命中 ServiceKeeper:AllowedLogRoots 白名单，已拒绝访问。");
+            }
+
+            var relToAllowedRoot = Path.GetRelativePath(matchedAllowedRoot, fullLogPath);
+            var allowedSegments = ParseAndValidateRelativeSegments(relToAllowedRoot);
+            if (allowedSegments.Length == 0)
+            {
+                throw new UserFriendlyException("日志路径不能指向允许根目录本身。");
+            }
+
+            if (Directory.Exists(matchedAllowedRoot))
+            {
+                var guarded = ResolveWithinTrustedRoot(matchedAllowedRoot, allowedSegments, allowEmpty: false);
+                return guarded.FullPath;
             }
 
             return fullLogPath;
@@ -167,15 +244,15 @@ namespace Yi.Abp.Domain.Managers
         private PathGuardResult ResolveInternal(string workDirectory, string? relativePath, bool allowEmpty)
         {
             var normalizedRoot = ValidateRootDirectory(workDirectory);
-            var resolvedRoot = ResolveCanonicalDirectory(normalizedRoot);
 
-            if (string.IsNullOrEmpty(relativePath) || string.IsNullOrWhiteSpace(relativePath))
+            if (string.IsNullOrWhiteSpace(relativePath))
             {
                 if (!allowEmpty)
                 {
                     throw new UserFriendlyException("目标相对路径不能为空。");
                 }
 
+                var resolvedRoot = ResolveCanonicalDirectory(normalizedRoot);
                 return new PathGuardResult(normalizedRoot, resolvedRoot, string.Empty);
             }
 
@@ -187,33 +264,51 @@ namespace Yi.Abp.Domain.Managers
                     throw new UserFriendlyException("目标相对路径不能为空。");
                 }
 
+                var resolvedRoot = ResolveCanonicalDirectory(normalizedRoot);
                 return new PathGuardResult(normalizedRoot, resolvedRoot, string.Empty);
+            }
+
+            return ResolveWithinTrustedRoot(normalizedRoot, segments, allowEmpty);
+        }
+
+        private PathGuardResult ResolveWithinTrustedRoot(string normalizedTrustedRoot, string[] segments, bool allowEmpty)
+        {
+            var resolvedRoot = ResolveCanonicalDirectory(normalizedTrustedRoot);
+
+            if (segments.Length == 0)
+            {
+                if (!allowEmpty)
+                {
+                    throw new UserFriendlyException("目标相对路径不能为空。");
+                }
+
+                return new PathGuardResult(normalizedTrustedRoot, resolvedRoot, string.Empty);
             }
 
             var combinedRelative = Path.Combine(segments);
             string fullPath;
             try
             {
-                fullPath = Path.GetFullPath(Path.Combine(normalizedRoot, combinedRelative));
+                fullPath = Path.GetFullPath(Path.Combine(normalizedTrustedRoot, combinedRelative));
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
                 throw new UserFriendlyException($"目标路径格式不合法：{ex.Message}");
             }
 
-            if (!IsPathWithinRoot(fullPath, normalizedRoot, allowEqual: allowEmpty))
+            if (!IsPathWithinRoot(fullPath, normalizedTrustedRoot, allowEqual: allowEmpty))
             {
-                throw new UserFriendlyException("非法路径：不允许访问工作目录之外的文件或目录。");
+                throw new UserFriendlyException("非法路径：不允许访问受信任根目录之外的文件或目录。");
             }
 
-            // 逐级校验 WorkDirectory 内所有祖先目录及目标文件/目录，防止符号链接或 Junction 逃逸
-            EnsureSegmentsDoNotEscapeViaReparsePoints(normalizedRoot, resolvedRoot, segments);
+            // 逐级校验受信任根目录内所有祖先目录及目标文件/目录，防止符号链接或 Junction 逃逸
+            EnsureSegmentsDoNotEscapeViaReparsePoints(normalizedTrustedRoot, resolvedRoot, segments);
 
             var normalizedRel = string.Join('/', segments);
             return new PathGuardResult(fullPath, resolvedRoot, normalizedRel);
         }
 
-        private string[] ParseAndValidateRelativeSegments(string rawRelativePath)
+        private static string[] ParseAndValidateRelativeSegments(string rawRelativePath)
         {
             if (rawRelativePath.Any(char.IsControl))
             {
@@ -230,24 +325,25 @@ namespace Yi.Abp.Domain.Managers
                 throw new UserFriendlyException("路径包含非法字符。");
             }
 
-            var trimmed = rawRelativePath.Trim();
-            if (string.IsNullOrEmpty(trimmed))
+            if (string.IsNullOrWhiteSpace(rawRelativePath))
             {
                 return Array.Empty<string>();
             }
 
+            var trimStart = rawRelativePath.TrimStart();
+
             // 拒绝绝对路径、UNC 路径、驱动器相对路径（如 C:appsettings.json）及 NTFS ADS 流（:）
-            if (Path.IsPathRooted(trimmed) || trimmed.StartsWith('/') || trimmed.StartsWith('\\'))
+            if (Path.IsPathRooted(trimStart) || trimStart.StartsWith('/') || trimStart.StartsWith('\\'))
             {
                 throw new UserFriendlyException("仅允许传入相对于工作目录的相对路径，禁止绝对路径或根路径。");
             }
 
-            if (trimmed.Contains(':'))
+            if (rawRelativePath.Contains(':'))
             {
                 throw new UserFriendlyException("路径不允许包含盘符或冒号(:)。");
             }
 
-            var rawSegments = trimmed.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+            var rawSegments = rawRelativePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
             var cleanSegments = new List<string>(rawSegments.Length);
 
             foreach (var rawSeg in rawSegments)
@@ -262,15 +358,97 @@ namespace Yi.Abp.Domain.Managers
                     continue;
                 }
 
-                if (rawSeg.IndexOfAny(InvalidSegmentChars) >= 0)
-                {
-                    throw new UserFriendlyException($"路径段 \"{rawSeg}\" 包含非法文件名字符。");
-                }
-
+                ValidatePathSegment(rawSeg);
                 cleanSegments.Add(rawSeg);
             }
 
             return cleanSegments.ToArray();
+        }
+
+        private static void ValidateAbsoluteLogPathRaw(string rawAbsolutePath)
+        {
+            if (rawAbsolutePath.Any(char.IsControl))
+            {
+                throw new UserFriendlyException("日志路径不能包含控制字符。");
+            }
+
+            if (rawAbsolutePath.Contains('"'))
+            {
+                throw new UserFriendlyException("日志路径不能包含双引号(\")。");
+            }
+
+            // 拒绝设备命名空间前缀（如 \\?\ 或 \\.\）
+            if (rawAbsolutePath.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                rawAbsolutePath.StartsWith(@"\\.\", StringComparison.Ordinal) ||
+                rawAbsolutePath.StartsWith(@"//?/", StringComparison.Ordinal) ||
+                rawAbsolutePath.StartsWith(@"//./", StringComparison.Ordinal))
+            {
+                throw new UserFriendlyException("安全拦截：日志路径不允许使用设备命名空间前缀。");
+            }
+
+            var root = Path.GetPathRoot(rawAbsolutePath);
+            if (string.IsNullOrEmpty(root))
+            {
+                throw new UserFriendlyException("日志路径格式不合法。");
+            }
+
+            // 严禁盘符后（或非盘符路径任意位置）出现 ':'，拦截 NTFS ADS 备用数据流
+            var isDrivePrefix = rawAbsolutePath.Length >= 2 &&
+                                char.IsLetter(rawAbsolutePath[0]) &&
+                                rawAbsolutePath[1] == ':';
+            var colonCheckStart = isDrivePrefix ? 2 : 0;
+            if (rawAbsolutePath.IndexOf(':', colonCheckStart) >= 0)
+            {
+                throw new UserFriendlyException("安全拦截：日志路径在盘符后包含冒号(:)，疑似 NTFS 备用数据流(ADS)，已拒绝访问。");
+            }
+
+            var remainder = rawAbsolutePath[root.Length..];
+            var rawSegments = remainder.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+            foreach (var rawSeg in rawSegments)
+            {
+                if (rawSeg == "..")
+                {
+                    throw new UserFriendlyException("日志路径不允许包含路径穿越段(..)。");
+                }
+
+                if (rawSeg == ".")
+                {
+                    continue;
+                }
+
+                ValidatePathSegment(rawSeg);
+            }
+        }
+
+        private static void ValidatePathSegment(string rawSegment)
+        {
+            if (rawSegment.Any(char.IsControl))
+            {
+                throw new UserFriendlyException($"路径段 \"{rawSegment}\" 不能包含控制字符。");
+            }
+
+            if (rawSegment.Contains(':'))
+            {
+                throw new UserFriendlyException($"路径段 \"{rawSegment}\" 不允许包含冒号(:)。");
+            }
+
+            if (rawSegment.EndsWith('.') || rawSegment.EndsWith(' '))
+            {
+                throw new UserFriendlyException($"路径段 \"{rawSegment}\" 不能以点(.)或空格结尾。");
+            }
+
+            if (rawSegment.IndexOfAny(InvalidSegmentChars) >= 0)
+            {
+                throw new UserFriendlyException($"路径段 \"{rawSegment}\" 包含非法文件名字符。");
+            }
+
+            // 校验 Windows 保留设备名（去掉首个 '.' 之前的主名，忽略尾随空格，大小写不敏感）
+            var dotIndex = rawSegment.IndexOf('.');
+            var baseName = (dotIndex >= 0 ? rawSegment[..dotIndex] : rawSegment).TrimEnd(' ');
+            if (WindowsReservedDeviceNames.Contains(baseName))
+            {
+                throw new UserFriendlyException($"路径段 \"{rawSegment}\" 为 Windows 保留设备名，已拒绝访问。");
+            }
         }
 
         private void EnsureSegmentsDoNotEscapeViaReparsePoints(
@@ -278,7 +456,6 @@ namespace Yi.Abp.Domain.Managers
             string resolvedRoot,
             string[] segments)
         {
-            // 先检查 WorkDirectory 本身是否为指向其他位置的重解析点，并以其解析结果为最终边界
             var currentLogical = normalizedRoot;
             var currentReal = resolvedRoot;
 
@@ -287,13 +464,13 @@ namespace Yi.Abp.Domain.Managers
                 currentLogical = Path.GetFullPath(Path.Combine(currentLogical, segment));
                 if (!IsPathWithinRoot(currentLogical, normalizedRoot, allowEqual: false))
                 {
-                    throw new UserFriendlyException("非法路径：目标路径越出服务工作目录边界。");
+                    throw new UserFriendlyException("非法路径：目标路径越出受信任根目录边界。");
                 }
 
                 var nextRealCandidate = Path.GetFullPath(Path.Combine(currentReal, segment));
                 if (!IsPathWithinRoot(nextRealCandidate, resolvedRoot, allowEqual: false))
                 {
-                    throw new UserFriendlyException("非法路径：目标真实路径越出服务工作目录边界。");
+                    throw new UserFriendlyException("非法路径：目标真实路径越出受信任根目录边界。");
                 }
 
                 if (TryGetFileAttributes(nextRealCandidate, out var attrs))
@@ -304,7 +481,7 @@ namespace Yi.Abp.Domain.Managers
                         if (!IsPathWithinRoot(resolvedTarget, resolvedRoot, allowEqual: true))
                         {
                             throw new UserFriendlyException(
-                                "安全拦截：检测到符号链接或目录联接指向工作目录之外，已拒绝访问。");
+                                "安全拦截：检测到符号链接或目录联接指向受信任根目录之外，已拒绝访问。");
                         }
 
                         currentReal = resolvedTarget;
@@ -316,22 +493,62 @@ namespace Yi.Abp.Domain.Managers
             }
         }
 
-        private void EnsurePathChainWithinBoundary(string fullPath, string boundaryRoot, string resolvedBoundary)
+        private string? FindMostSpecificMatchingRoot(string candidatePath, IReadOnlyList<string> allowedRoots)
         {
-            if (TryGetFileAttributes(fullPath, out var attrs) && (attrs & FileAttributes.ReparsePoint) != 0)
+            string? bestMatch = null;
+            foreach (var root in allowedRoots)
             {
-                var resolvedTarget = ResolveReparsePointTarget(fullPath, attrs);
-                if (!IsPathWithinRoot(resolvedTarget, resolvedBoundary, allowEqual: true))
+                if (IsPathWithinRoot(candidatePath, root, allowEqual: false))
                 {
-                    throw new UserFriendlyException(
-                        "安全拦截：日志文件为指向外部位置的符号链接，已拒绝访问。");
+                    if (bestMatch == null || root.Length > bestMatch.Length)
+                    {
+                        bestMatch = root;
+                    }
                 }
             }
 
-            if (!IsPathWithinRoot(fullPath, boundaryRoot, allowEqual: false))
+            return bestMatch;
+        }
+
+        private static IReadOnlyList<string> NormalizeAllowedRoots(IEnumerable<string>? allowedLogRoots)
+        {
+            if (allowedLogRoots == null)
             {
-                throw new UserFriendlyException("日志路径非法越界。");
+                return Array.Empty<string>();
             }
+
+            var comparer = OperatingSystem.IsWindows()
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal;
+
+            var normalized = new List<string>();
+            foreach (var raw in allowedLogRoots)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                var trimmed = raw.Trim();
+                if (Path.IsPathRooted(trimmed) && !Path.IsPathFullyQualified(trimmed))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var full = Path.IsPathFullyQualified(trimmed)
+                        ? Path.GetFullPath(trimmed)
+                        : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, trimmed));
+                    normalized.Add(NormalizeDirectoryPath(full));
+                }
+                catch
+                {
+                    // 忽略非法白名单配置项
+                }
+            }
+
+            return normalized.Distinct(comparer).ToList();
         }
 
         private static string ResolveCanonicalDirectory(string directoryPath)
@@ -423,15 +640,6 @@ namespace Yi.Abp.Domain.Managers
             catch (UnauthorizedAccessException)
             {
                 throw new UserFriendlyException($"无权访问目标路径：{path}");
-            }
-        }
-
-        private static void RejectTraversalSegmentsInAbsolutePath(string path, string fieldName)
-        {
-            var segments = path.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
-            if (segments.Any(seg => seg == ".."))
-            {
-                throw new UserFriendlyException($"{fieldName} 不允许包含路径穿越段(..)。");
             }
         }
 

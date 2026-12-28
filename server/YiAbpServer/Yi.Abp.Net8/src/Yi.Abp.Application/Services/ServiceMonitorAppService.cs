@@ -166,7 +166,7 @@ namespace Yi.Abp.Application.Services
             return entity;
         }
 
-        private static ServiceMonitorSnapshotDto MergeSnapshot(
+        internal static ServiceMonitorSnapshotDto MergeSnapshot(
             ManagedServiceEntity entity,
             ServiceMonitorSnapshot? snapshot,
             DateTime? engineHeartbeat)
@@ -179,6 +179,41 @@ namespace Yi.Abp.Application.Services
             var effectiveStatus = useEntityStatus ? entity.LastKnownStatus : snapshot!.Status;
             var effectiveCheckTime = useEntityStatus ? entity.LastCheckTime : snapshot!.LastCheckTime;
 
+            int? effectivePid;
+            bool effectiveIsAlive;
+
+            if (!entity.MonitorEnabled)
+            {
+                effectivePid = null;
+                effectiveIsAlive = false;
+            }
+            else if (useEntityStatus)
+            {
+                if (effectiveStatus == ServiceStatusEnum.Running)
+                {
+                    var candidatePid = entity.LastPid is > 0
+                        ? entity.LastPid
+                        : (snapshot?.Status == ServiceStatusEnum.Running && snapshot.Pid is > 0 ? snapshot.Pid : null);
+                    effectivePid = candidatePid;
+                    effectiveIsAlive = effectivePid.HasValue;
+                }
+                else
+                {
+                    effectivePid = null;
+                    effectiveIsAlive = false;
+                }
+            }
+            else
+            {
+                var isActiveState = effectiveStatus is ServiceStatusEnum.Running
+                    or ServiceStatusEnum.Starting
+                    or ServiceStatusEnum.Stopping
+                    or ServiceStatusEnum.Paused;
+
+                effectivePid = isActiveState && snapshot!.Pid is > 0 ? snapshot.Pid : null;
+                effectiveIsAlive = effectivePid.HasValue && snapshot!.IsProcessAlive;
+            }
+
             return new ServiceMonitorSnapshotDto
             {
                 ServiceId = entity.Id,
@@ -189,15 +224,13 @@ namespace Yi.Abp.Application.Services
                 MonitorEnabled = entity.MonitorEnabled,
                 Status = effectiveStatus,
                 PreviousStatus = snapshot?.PreviousStatus,
-                Pid = effectiveStatus == ServiceStatusEnum.Running || effectiveStatus == ServiceStatusEnum.Starting || effectiveStatus == ServiceStatusEnum.Stopping || effectiveStatus == ServiceStatusEnum.Paused
-                    ? (snapshot?.Pid ?? entity.LastPid)
-                    : null,
-                IsProcessAlive = !useEntityStatus && snapshot!.IsProcessAlive,
-                WorkingSetMb = !useEntityStatus ? snapshot!.WorkingSetMb : null,
-                ProcessStartTime = !useEntityStatus ? snapshot!.ProcessStartTime : null,
+                Pid = effectivePid,
+                IsProcessAlive = effectiveIsAlive,
+                WorkingSetMb = !useEntityStatus && entity.MonitorEnabled ? snapshot!.WorkingSetMb : null,
+                ProcessStartTime = !useEntityStatus && entity.MonitorEnabled ? snapshot!.ProcessStartTime : null,
                 LastCheckTime = effectiveCheckTime,
                 LastStatusChangedTime = snapshot?.LastStatusChangedTime,
-                LastError = useEntityStatus ? null : snapshot!.LastError,
+                LastError = useEntityStatus || !entity.MonitorEnabled ? null : snapshot!.LastError,
                 MonitorHeartbeatTime = snapshot?.MonitorHeartbeatTime ?? engineHeartbeat
             };
         }

@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using Microsoft.Extensions.Options;
 using Volo.Abp;
 using Xunit;
 using Yi.Abp.Domain.Managers;
+using Yi.Abp.Domain.Shared.Options;
 
 namespace ServiceKeeper.Tests;
 
@@ -200,6 +202,81 @@ public class PathGuardTests : IDisposable
 
             Assert.Throws<UserFriendlyException>(() =>
                 _guard.ResolveAndGuardLogPath(_workDir, null, "stdout.log"));
+        }
+    }
+
+    [Theory]
+    [InlineData("CON")]
+    [InlineData("PRN")]
+    [InlineData("AUX.txt")]
+    [InlineData("sub/PRN.json")]
+    [InlineData("sub/COM1.json")]
+    [InlineData("com1.log")]
+    [InlineData("LPT9")]
+    [InlineData("appsettings.json.")]
+    [InlineData("sub /a.json")]
+    [InlineData("appsettings.json ")]
+    [InlineData("appsettings.json:stream")]
+    public void ResolveFilePath_RejectsWindowsReservedDeviceNamesTrailingDotSpaceAndAds(string maliciousPath)
+    {
+        Assert.Throws<UserFriendlyException>(() => _guard.ResolveFilePath(_workDir, maliciousPath));
+        Assert.Throws<UserFriendlyException>(() => _guard.ResolveDirectoryPath(_workDir, maliciousPath));
+        Assert.Throws<UserFriendlyException>(() => _guard.ResolveAndGuardLogPath(_workDir, maliciousPath, "stdout.log"));
+    }
+
+    [Fact]
+    public void ResolveAndGuardLogPath_BlocksArbitraryHostFilesWhenAllowedLogRootsEmpty()
+    {
+        // 默认 AllowedLogRoots 为空：严禁读取 WorkDirectory 之外的宿主机任意文件
+        Assert.Throws<UserFriendlyException>(() =>
+            _guard.ResolveAndGuardLogPath(_workDir, @"C:\Windows\win.ini", "stdout.log"));
+
+        var externalAppSettings = Path.Combine(_outsideDir, "appsettings.json");
+        File.WriteAllText(externalAppSettings, "{\"secret\":true}");
+        Assert.Throws<UserFriendlyException>(() =>
+            _guard.ResolveAndGuardLogPath(_workDir, externalAppSettings, "stdout.log"));
+    }
+
+    [Fact]
+    public void ResolveAndGuardLogPath_AllowedLogRootsPermitsNormalFile_AndBlocksAdsAndExternalJunction()
+    {
+        var allowedRoot = Path.Combine(_baseTempDir, "AllowedLogs");
+        Directory.CreateDirectory(Path.Combine(allowedRoot, "app1"));
+        var validExternalLog = Path.Combine(allowedRoot, "app1", "service.log");
+        File.WriteAllText(validExternalLog, "ok");
+
+        var guardWithWhitelist = new PathGuard(Options.Create(new ServiceKeeperOptions
+        {
+            AllowedLogRoots = new List<string> { allowedRoot }
+        }));
+
+        // 1. 合法的白名单内普通日志文件正常放行
+        var resolved = guardWithWhitelist.ResolveAndGuardLogPath(_workDir, validExternalLog, "stdout.log");
+        Assert.Equal(validExternalLog, resolved);
+
+        // 2. 盘符后含 ':' 的 NTFS ADS 备用数据流必须被拦截（即使在白名单目录内）
+        Assert.Throws<UserFriendlyException>(() =>
+            guardWithWhitelist.ResolveAndGuardLogPath(_workDir, $"{validExternalLog}:stream", "stdout.log"));
+        Assert.Throws<UserFriendlyException>(() =>
+            guardWithWhitelist.ResolveAndGuardLogPath(_workDir, @"C:\Logs\app.log:stream", "stdout.log", new[] { @"C:\Logs" }));
+
+        // 3. 白名单内含保留设备名或段尾点空格也必须被拦截
+        Assert.Throws<UserFriendlyException>(() =>
+            guardWithWhitelist.ResolveAndGuardLogPath(_workDir, Path.Combine(allowedRoot, "app1", "CON.log"), "stdout.log"));
+        Assert.Throws<UserFriendlyException>(() =>
+            guardWithWhitelist.ResolveAndGuardLogPath(_workDir, Path.Combine(allowedRoot, "app1", "service.log."), "stdout.log"));
+
+        // 4. 构造外部目录联接 ExtLinkLogs -> OutsideDir，即使父目录 allowedRoot 在白名单内也必须被逐级拦截
+        if (OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(Path.Combine(_outsideDir, "secret.ini"), "top-secret-ini");
+            var extLinkLogs = Path.Combine(allowedRoot, "ExtLinkLogs");
+            CreateWindowsJunction(extLinkLogs, _outsideDir);
+            _junctionsToCleanup.Add(extLinkLogs);
+
+            var escapedPath = Path.Combine(extLinkLogs, "secret.ini");
+            Assert.Throws<UserFriendlyException>(() =>
+                guardWithWhitelist.ResolveAndGuardLogPath(_workDir, escapedPath, "stdout.log"));
         }
     }
 

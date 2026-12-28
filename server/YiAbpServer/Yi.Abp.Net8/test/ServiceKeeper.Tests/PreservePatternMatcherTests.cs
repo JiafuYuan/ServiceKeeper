@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.Json;
 using Xunit;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Managers;
@@ -82,5 +84,63 @@ public class PreservePatternMatcherTests
         Assert.Empty(_matcher.ParsePatterns("[]"));
         Assert.Equal(4, _matcher.ParsePatterns(null).Count);
         Assert.Equal(4, _matcher.ParsePatterns("   ").Count);
+    }
+
+    [Fact]
+    public void MatchGlob_PathologicalReDoSPatterns_CompleteUnder50MsWithoutBacktracking()
+    {
+        // 预热 JIT，避免首次编译耗时干扰计时
+        _ = _matcher.IsMatch("warmup/file.txt", new[] { "**/x", "*a*b" });
+
+        // QA 复现用例 1: ("**/" * 16) + "x" 匹配 ("a/" * 18) + "b"
+        var pattern1 = string.Concat(Enumerable.Repeat("**/", 16)) + "x";
+        var path1 = string.Concat(Enumerable.Repeat("a/", 18)) + "b";
+
+        var sw1 = Stopwatch.StartNew();
+        var match1 = _matcher.IsMatch(path1, new[] { pattern1 });
+        sw1.Stop();
+
+        Assert.False(match1);
+        Assert.True(sw1.ElapsedMilliseconds < 50, $"用例1耗时 {sw1.ElapsedMilliseconds} ms，超过 50 ms 上限");
+
+        // QA 复现用例 2: ("*a" * 20) + "*b" 匹配 ("a" * 25) + "c"
+        var pattern2 = string.Concat(Enumerable.Repeat("*a", 20)) + "*b";
+        var path2 = new string('a', 25) + "c";
+
+        var sw2 = Stopwatch.StartNew();
+        var match2 = _matcher.IsMatch(path2, new[] { pattern2 });
+        sw2.Stop();
+
+        Assert.False(match2);
+        Assert.True(sw2.ElapsedMilliseconds < 50, $"用例2耗时 {sw2.ElapsedMilliseconds} ms，超过 50 ms 上限");
+
+        // 不可折叠的交替跨级通配用例: ("**/a/" * 8) + "x" 匹配 ("a/" * 18) + "b"
+        var pattern3 = string.Concat(Enumerable.Repeat("**/a/", 8)) + "x";
+        var sw3 = Stopwatch.StartNew();
+        var match3 = _matcher.IsMatch(path1, new[] { pattern3 });
+        sw3.Stop();
+
+        Assert.False(match3);
+        Assert.True(sw3.ElapsedMilliseconds < 50, $"用例3耗时 {sw3.ElapsedMilliseconds} ms，超过 50 ms 上限");
+    }
+
+    [Fact]
+    public void PatternLimits_EnforcesMaxLength256AndMaxCount100()
+    {
+        var exactLimitPattern = new string('a', PreservePatternMatcher.MaxPatternLength);
+        var overLimitPattern = new string('b', PreservePatternMatcher.MaxPatternLength + 1);
+
+        var json = JsonSerializer.Serialize(new[] { exactLimitPattern, overLimitPattern });
+        var parsed = _matcher.ParsePatterns(json);
+        Assert.Single(parsed);
+        Assert.Equal(exactLimitPattern, parsed[0]);
+        Assert.True(_matcher.IsMatch(exactLimitPattern, new[] { exactLimitPattern }));
+        Assert.False(_matcher.IsMatch(overLimitPattern, new[] { overLimitPattern }));
+
+        var manyPatterns = Enumerable.Range(1, 150).Select(i => $"file_{i:D3}.json").ToList();
+        var parsedMany = _matcher.ParsePatterns(JsonSerializer.Serialize(manyPatterns));
+        Assert.Equal(PreservePatternMatcher.MaxPatternCount, parsedMany.Count);
+        Assert.True(_matcher.IsMatch("file_100.json", manyPatterns));
+        Assert.False(_matcher.IsMatch("file_101.json", manyPatterns));
     }
 }

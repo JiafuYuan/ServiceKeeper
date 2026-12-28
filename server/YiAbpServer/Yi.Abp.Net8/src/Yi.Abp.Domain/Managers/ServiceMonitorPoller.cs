@@ -82,13 +82,13 @@ namespace Yi.Abp.Domain.Managers
                             MonitorEnabled = false,
                             Status = existingDisabled?.Status ?? service.LastKnownStatus,
                             PreviousStatus = existingDisabled?.PreviousStatus,
-                            Pid = existingDisabled?.Pid ?? service.LastPid,
-                            IsProcessAlive = existingDisabled?.IsProcessAlive ?? false,
-                            WorkingSetMb = existingDisabled?.WorkingSetMb,
-                            ProcessStartTime = existingDisabled?.ProcessStartTime,
+                            Pid = null,
+                            IsProcessAlive = false,
+                            WorkingSetMb = null,
+                            ProcessStartTime = null,
                             LastCheckTime = existingDisabled?.LastCheckTime ?? service.LastCheckTime,
                             LastStatusChangedTime = existingDisabled?.LastStatusChangedTime,
-                            LastError = existingDisabled?.LastError,
+                            LastError = null,
                             MonitorHeartbeatTime = heartbeatTime
                         };
                         snapshots.Add(_store.UpsertSnapshot(passiveSnapshot));
@@ -228,32 +228,14 @@ namespace Yi.Abp.Domain.Managers
                 }
 
                 // 仅在状态/PID 变化或距上次落库 >= 60s 时回写 SQLite，避免高频写入
-                var shouldPersist = statusChanged ||
-                                    pidChanged ||
-                                    !_lastDbPersistTimes.TryGetValue(service.Id, out var lastPersist) ||
-                                    (checkTime - lastPersist) >= DbPersistMinInterval;
-
-                if (shouldPersist)
-                {
-                    try
-                    {
-                        await repository._Db.Updateable<ManagedServiceEntity>()
-                            .SetColumns(x => new ManagedServiceEntity
-                            {
-                                LastKnownStatus = resolvedStatus,
-                                LastPid = resolvedPid,
-                                LastCheckTime = checkTime
-                            })
-                            .Where(x => x.Id == service.Id && !x.IsDeleted)
-                            .ExecuteCommandAsync();
-
-                        _lastDbPersistTimes[service.Id] = checkTime;
-                    }
-                    catch (Exception dbEx)
-                    {
-                        _logger.LogWarning(dbEx, "回写托管服务 {ServiceName} 监控状态到数据库失败。", service.ServiceName);
-                    }
-                }
+                await PersistServiceStatusIfNeededAsync(
+                    repository,
+                    service,
+                    resolvedStatus,
+                    resolvedPid,
+                    statusChanged,
+                    pidChanged,
+                    checkTime);
 
                 return stored;
             }
@@ -266,6 +248,7 @@ namespace Yi.Abp.Domain.Managers
                 _logger.LogWarning(ex, "单服务巡检异常（已隔离，不影响其他服务）：{ServiceName}", service.ServiceName);
 
                 var statusChanged = previousStatus != ServiceStatusEnum.Error;
+                var pidChanged = previousPid != null;
                 var errorSnapshot = new ServiceMonitorSnapshot
                 {
                     ServiceId = service.Id,
@@ -304,7 +287,56 @@ namespace Yi.Abp.Domain.Managers
                     await DispatchStatusChangeHandlersAsync(statusHandlers, errorEvent, cancellationToken);
                 }
 
+                // 巡检异常进入 Error 状态时，按相同变更/节流策略回写数据库，保持“服务管理”与“运行监控”一致
+                await PersistServiceStatusIfNeededAsync(
+                    repository,
+                    service,
+                    ServiceStatusEnum.Error,
+                    resolvedPid: null,
+                    statusChanged,
+                    pidChanged,
+                    checkTime);
+
                 return storedError;
+            }
+        }
+
+        private async Task PersistServiceStatusIfNeededAsync(
+            ISqlSugarRepository<ManagedServiceEntity, Guid> repository,
+            ManagedServiceEntity service,
+            ServiceStatusEnum resolvedStatus,
+            int? resolvedPid,
+            bool statusChanged,
+            bool pidChanged,
+            DateTime checkTime)
+        {
+            var shouldPersist = statusChanged ||
+                                pidChanged ||
+                                !_lastDbPersistTimes.TryGetValue(service.Id, out var lastPersist) ||
+                                (checkTime - lastPersist) >= DbPersistMinInterval;
+
+            if (!shouldPersist)
+            {
+                return;
+            }
+
+            try
+            {
+                await repository._Db.Updateable<ManagedServiceEntity>()
+                    .SetColumns(x => new ManagedServiceEntity
+                    {
+                        LastKnownStatus = resolvedStatus,
+                        LastPid = resolvedPid,
+                        LastCheckTime = checkTime
+                    })
+                    .Where(x => x.Id == service.Id && !x.IsDeleted)
+                    .ExecuteCommandAsync();
+
+                _lastDbPersistTimes[service.Id] = checkTime;
+            }
+            catch (Exception dbEx)
+            {
+                _logger.LogWarning(dbEx, "回写托管服务 {ServiceName} 监控状态到数据库失败。", service.ServiceName);
             }
         }
 

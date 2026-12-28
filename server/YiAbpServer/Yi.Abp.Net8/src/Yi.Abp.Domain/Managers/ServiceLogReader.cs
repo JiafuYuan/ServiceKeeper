@@ -255,7 +255,11 @@ namespace Yi.Abp.Domain.Managers
             }
 
             var startedMidFile = position > 0;
-            var (decoded, encodingName) = DecodeLogBytes(combined, startedMidFile);
+            // 仅在确实从文件中部任意字节偏移切块时，允许在 UTF-8 分支内跳过开头续字节；绝不对 GBK 分支裁剪
+            var (decoded, encodingName) = DecodeLogBytes(
+                combined,
+                isStartOfFile: !startedMidFile,
+                trimLeadingUtf8Continuations: startedMidFile);
             var allLines = SplitLines(decoded);
 
             // 若从文件中部开始扫描且不是从文件开头读起，丢弃首行可能残缺的半行
@@ -334,20 +338,34 @@ namespace Yi.Abp.Domain.Managers
                 Array.Resize(ref buffer, actualRead);
             }
 
-            // 如果单次达到上限且未读到文件末尾，尽量回退至最后一个完整换行符，避免截断多字节字符
+            // 如果单次达到上限且未读到文件末尾，优先回退至最后一个完整换行符；
+            // 若整块无换行符（超长单行 > 512 KB），则按 UTF-8 / GBK 字符边界回退未闭合多字节尾部
             var hasMore = effectiveOffset + actualRead < currentLength;
             if (hasMore && actualRead > 0)
             {
                 var lastNewline = Array.LastIndexOf(buffer, (byte)'\n');
-                if (lastNewline > 0)
+                if (lastNewline >= 0)
                 {
                     actualRead = lastNewline + 1;
                     Array.Resize(ref buffer, actualRead);
                 }
+                else
+                {
+                    var trimmedLength = AlignChunkEndToCharacterBoundary(buffer, isStartOfFile: effectiveOffset == 0);
+                    if (trimmedLength > 0 && trimmedLength < actualRead)
+                    {
+                        actualRead = trimmedLength;
+                        Array.Resize(ref buffer, actualRead);
+                    }
+                }
             }
 
             var nextOffset = effectiveOffset + actualRead;
-            var (decoded, encodingName) = DecodeLogBytes(buffer, startedMidFile: effectiveOffset > 0);
+            // 增量拉取起点已经对齐，禁止跳过开头 0x80..0xBF，避免误伤 GBK 中文首字节
+            var (decoded, encodingName) = DecodeLogBytes(
+                buffer,
+                isStartOfFile: effectiveOffset == 0,
+                trimLeadingUtf8Continuations: false);
             var lines = SplitLines(decoded);
 
             return new ServiceLogReadResult
@@ -364,6 +382,146 @@ namespace Yi.Abp.Domain.Managers
                 Encoding = encodingName,
                 LastModifiedTime = lastModified
             };
+        }
+
+        /// <summary>
+        /// 当增量块超过 512 KB 且整块无 '\n' 时，对齐块尾至完整的多字节字符边界：
+        /// 1. 优先识别末尾 1~3 字节未闭合的 UTF-8 序列并验证前缀是否为合法 UTF-8；
+        /// 2. 若块内容非合法 UTF-8（将回退 GBK），则从前向后扫描双字节对，若末字节为孤立的 GBK 高位首字节（0x81..0xFE）则回退 1 字节。
+        /// </summary>
+        private static int AlignChunkEndToCharacterBoundary(byte[] buffer, bool isStartOfFile)
+        {
+            var len = buffer.Length;
+            if (len <= 1)
+            {
+                return len;
+            }
+
+            var bomStart = isStartOfFile && len >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF
+                ? 3
+                : 0;
+
+            var incompleteUtf8Tail = GetTrailingIncompleteUtf8ByteCount(buffer);
+            var utf8CandidateEnd = len - incompleteUtf8Tail;
+            if (utf8CandidateEnd > bomStart && IsValidStrictUtf8(buffer, bomStart, utf8CandidateEnd - bomStart))
+            {
+                return utf8CandidateEnd;
+            }
+
+            // 若整块本身就是完整合法 UTF-8，直接保留全长
+            if (incompleteUtf8Tail > 0 && IsValidStrictUtf8(buffer, bomStart, len - bomStart))
+            {
+                return len;
+            }
+
+            // 非 UTF-8 走 GBK 路径：从前向后扫描完整双字节对，判断末尾是否为未配对的孤立首字节
+            if (HasTrailingUnpairedGbkLeadByte(buffer))
+            {
+                return len - 1;
+            }
+
+            return len;
+        }
+
+        private static int GetTrailingIncompleteUtf8ByteCount(ReadOnlySpan<byte> buffer)
+        {
+            var len = buffer.Length;
+            if (len == 0)
+            {
+                return 0;
+            }
+
+            var continuationCount = 0;
+            var pos = len - 1;
+            while (pos >= 0 && continuationCount < 3 && (buffer[pos] & 0xC0) == 0x80)
+            {
+                continuationCount++;
+                pos--;
+            }
+
+            if (pos < 0)
+            {
+                return 0;
+            }
+
+            var lead = buffer[pos];
+            int expectedLength;
+            if (lead is >= 0xC2 and <= 0xDF)
+            {
+                expectedLength = 2;
+            }
+            else if (lead is >= 0xE0 and <= 0xEF)
+            {
+                expectedLength = 3;
+            }
+            else if (lead is >= 0xF0 and <= 0xF4)
+            {
+                expectedLength = 4;
+            }
+            else
+            {
+                return 0;
+            }
+
+            var availableLength = len - pos;
+            return availableLength < expectedLength ? availableLength : 0;
+        }
+
+        private static bool IsValidStrictUtf8(byte[] buffer, int index, int count)
+        {
+            if (count <= 0)
+            {
+                return true;
+            }
+
+            try
+            {
+                _ = StrictUtf8NoBom.GetCharCount(buffer, index, count);
+                return true;
+            }
+            catch (DecoderFallbackException)
+            {
+                return false;
+            }
+        }
+
+        private static bool HasTrailingUnpairedGbkLeadByte(ReadOnlySpan<byte> buffer)
+        {
+            var i = 0;
+            var len = buffer.Length;
+            while (i < len)
+            {
+                var b = buffer[i];
+                if (b < 0x80)
+                {
+                    i++;
+                    continue;
+                }
+
+                if (b is >= 0x81 and <= 0xFE)
+                {
+                    if (i == len - 1)
+                    {
+                        return true;
+                    }
+
+                    var trail = buffer[i + 1];
+                    if (trail is >= 0x40 and <= 0xFE && trail != 0x7F)
+                    {
+                        i += 2;
+                    }
+                    else
+                    {
+                        i++;
+                    }
+
+                    continue;
+                }
+
+                i++;
+            }
+
+            return false;
         }
 
         private static async Task<int> ReadExactUpToAsync(
@@ -388,49 +546,58 @@ namespace Yi.Abp.Domain.Managers
             return total;
         }
 
-        private static (string Text, string EncodingName) DecodeLogBytes(byte[] bytes, bool startedMidFile)
+        private static (string Text, string EncodingName) DecodeLogBytes(
+            byte[] bytes,
+            bool isStartOfFile,
+            bool trimLeadingUtf8Continuations)
         {
             if (bytes.Length == 0)
             {
                 return (string.Empty, "UTF-8");
             }
 
-            var startIndex = 0;
-            if (!startedMidFile && bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            var bomStart = 0;
+            if (isStartOfFile && bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             {
-                startIndex = 3;
-            }
-            else if (startedMidFile)
-            {
-                // 从文件中部切块时，跳过开头可能出现的 UTF-8 续字节 (10xxxxxx)
-                while (startIndex < bytes.Length && (bytes[startIndex] & 0xC0) == 0x80)
-                {
-                    startIndex++;
-                }
+                bomStart = 3;
             }
 
-            var length = bytes.Length - startIndex;
-            if (length <= 0)
+            if (bomStart >= bytes.Length)
             {
                 return (string.Empty, "UTF-8");
             }
 
-            try
+            // 仅在 UTF-8 解码尝试分支内处理文件中部切块可能产生的前导 UTF-8 续字节 (10xxxxxx)
+            var utf8Start = bomStart;
+            if (trimLeadingUtf8Continuations)
             {
-                var text = StrictUtf8NoBom.GetString(bytes, startIndex, length);
-                return (text, "UTF-8");
+                while (utf8Start < bytes.Length && (bytes[utf8Start] & 0xC0) == 0x80)
+                {
+                    utf8Start++;
+                }
             }
-            catch (DecoderFallbackException)
+
+            if (utf8Start < bytes.Length)
             {
                 try
                 {
-                    var gbk = Encoding.GetEncoding(936);
-                    return (gbk.GetString(bytes, startIndex, length), "GBK");
+                    var text = StrictUtf8NoBom.GetString(bytes, utf8Start, bytes.Length - utf8Start);
+                    return (text, "UTF-8");
                 }
-                catch
+                catch (DecoderFallbackException)
                 {
-                    return (Encoding.UTF8.GetString(bytes, startIndex, length), "UTF-8");
+                    // 回退至 GBK（绝不使用 utf8Start，保留完整原始字节避免误伤 GBK 首字节）
                 }
+            }
+
+            try
+            {
+                var gbk = Encoding.GetEncoding(936);
+                return (gbk.GetString(bytes, bomStart, bytes.Length - bomStart), "GBK");
+            }
+            catch
+            {
+                return (Encoding.UTF8.GetString(bytes, bomStart, bytes.Length - bomStart), "UTF-8");
             }
         }
 

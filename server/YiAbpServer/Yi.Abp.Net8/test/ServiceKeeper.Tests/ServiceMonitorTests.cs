@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Reflection;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -8,6 +9,7 @@ using Volo.Abp.Data;
 using Volo.Abp.Domain.Entities;
 using Volo.Abp.Guids;
 using Xunit;
+using Yi.Abp.Application.Services;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Managers;
 using Yi.Abp.Domain.Shared.Enums;
@@ -247,10 +249,135 @@ public class ServiceMonitorTests : IDisposable
         Assert.Equal(ServiceStatusEnum.Error, badSnap.Status);
         Assert.Contains("模拟 NSSM 探测崩溃", badSnap.LastError);
 
+        // [m-3] 异常进入 Error 状态必须同步回写数据库 LastKnownStatus = Error 与 LastCheckTime
+        var badDbRow = await _db.Queryable<ManagedServiceEntity>().FirstAsync(x => x.Id == badSvc.Id);
+        Assert.Equal(ServiceStatusEnum.Error, badDbRow.LastKnownStatus);
+        Assert.Null(badDbRow.LastPid);
+        Assert.NotNull(badDbRow.LastCheckTime);
+
         var goodSnap = Assert.Single(snapshots, s => s.ServiceName == "HealthySvc");
         Assert.Equal(ServiceStatusEnum.Running, goodSnap.Status);
         Assert.Equal(9999, goodSnap.Pid);
         Assert.True(goodSnap.IsProcessAlive);
+    }
+
+    [Fact]
+    public async Task Poller_WhenMonitorDisabled_ClearsTransientProcessMetricsAndError()
+    {
+        var svc = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "PausedMonitorSvc",
+            DisplayName = "停用监控服务",
+            WorkDirectory = _tempDir,
+            ExecutablePath = "app.exe",
+            StdoutLogPath = Path.Combine(_tempDir, "logs", "out.log"),
+            StderrLogPath = Path.Combine(_tempDir, "logs", "err.log"),
+            LastKnownStatus = ServiceStatusEnum.Running,
+            LastPid = 8888,
+            MonitorEnabled = false
+        };
+        await _serviceRepo.InsertAsync(svc);
+
+        var store = new ServiceMonitorStore();
+        store.UpsertSnapshot(new ServiceMonitorSnapshot
+        {
+            ServiceId = svc.Id,
+            ServiceName = svc.ServiceName,
+            DisplayName = svc.DisplayName,
+            MonitorEnabled = true,
+            Status = ServiceStatusEnum.Running,
+            Pid = 8888,
+            IsProcessAlive = true,
+            WorkingSetMb = 256.5,
+            ProcessStartTime = DateTime.Now.AddHours(-1),
+            LastError = "stale error"
+        });
+
+        var fakeNssm = new DelegateNssmExecutor(_ => Task.FromResult(new NssmStatusResult { Status = ServiceStatusEnum.Running }));
+        var fakeInspector = new DelegateProcessInspector(_ => new ServiceProcessSnapshot());
+        using var sp = BuildServiceProvider(fakeNssm, fakeInspector);
+        var poller = new ServiceMonitorPoller(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            store,
+            NullLogger<ServiceMonitorPoller>.Instance);
+
+        var snapshots = await poller.PollAllAsync();
+        var snap = Assert.Single(snapshots);
+        Assert.False(snap.MonitorEnabled);
+        Assert.Null(snap.Pid);
+        Assert.False(snap.IsProcessAlive);
+        Assert.Null(snap.WorkingSetMb);
+        Assert.Null(snap.ProcessStartTime);
+        Assert.Null(snap.LastError);
+    }
+
+    [Fact]
+    public void ProcessInspector_EnrichProcessMetricsCore_IsolatesHasExitedFailureAndPreservesMemoryAndStartTime()
+    {
+        var expectedStart = new DateTime(2026, 12, 28, 8, 0, 0);
+        var snapshot = new ServiceProcessSnapshot
+        {
+            IsFound = true,
+            ScmStatus = ServiceStatusEnum.Running,
+            Pid = 1234
+        };
+
+        // 模拟非管理员调用 HasExited 触发 Win32Exception(Access Denied)，但 WorkingSet64 与 StartTime 可采集
+        WindowsServiceProcessInspector.EnrichProcessMetricsCore(
+            snapshot,
+            getHasExited: () => throw new Win32Exception(5, "Access is denied"),
+            getWorkingSet64: () => 64L * 1024 * 1024,
+            getStartTime: () => expectedStart);
+
+        Assert.True(snapshot.IsProcessAlive);
+        Assert.Equal(64.0, snapshot.WorkingSetMb);
+        Assert.Equal(expectedStart, snapshot.ProcessStartTime);
+    }
+
+    [Fact]
+    public void MergeSnapshot_WhenUseEntityStatus_EliminatesStalePidWithExitedMisleadingState()
+    {
+        var now = DateTime.Now;
+        var entity = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "MergeTestSvc",
+            DisplayName = "合并测试",
+            WorkDirectory = _tempDir,
+            ExecutablePath = "app.exe",
+            MonitorEnabled = true,
+            LastKnownStatus = ServiceStatusEnum.Stopped,
+            LastPid = 5555,
+            LastCheckTime = now
+        };
+
+        var olderSnapshot = new ServiceMonitorSnapshot
+        {
+            ServiceId = entity.Id,
+            ServiceName = entity.ServiceName,
+            Status = ServiceStatusEnum.Running,
+            Pid = 5555,
+            IsProcessAlive = true,
+            LastCheckTime = now.AddSeconds(-10)
+        };
+
+        // 1. useEntityStatus=true 且非运行态（Stopped）：Pid 必须置 null，IsProcessAlive 为 false
+        var stoppedDto = ServiceMonitorAppService.MergeSnapshot(entity, olderSnapshot, now);
+        Assert.Equal(ServiceStatusEnum.Stopped, stoppedDto.Status);
+        Assert.Null(stoppedDto.Pid);
+        Assert.False(stoppedDto.IsProcessAlive);
+
+        // 2. useEntityStatus=true 且为 Running 且有有效 PID：IsProcessAlive 为 true（不再出现非空 PID + 已退出）
+        entity.LastKnownStatus = ServiceStatusEnum.Running;
+        var runningDto = ServiceMonitorAppService.MergeSnapshot(entity, olderSnapshot, now);
+        Assert.Equal(ServiceStatusEnum.Running, runningDto.Status);
+        Assert.Equal(5555, runningDto.Pid);
+        Assert.True(runningDto.IsProcessAlive);
+
+        // 3. useEntityStatus=true 且为 Paused/Error：Pid 置 null，IsProcessAlive 为 false
+        entity.LastKnownStatus = ServiceStatusEnum.Paused;
+        var pausedDto = ServiceMonitorAppService.MergeSnapshot(entity, olderSnapshot, now);
+        Assert.Null(pausedDto.Pid);
+        Assert.False(pausedDto.IsProcessAlive);
     }
 
     [Fact]

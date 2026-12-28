@@ -204,4 +204,55 @@ public class ServiceConfigManagerTests : IDisposable
         var savedBytes = await File.ReadAllBytesAsync(bomPath);
         Assert.True(savedBytes.Length >= 3 && savedBytes[0] == 0xEF && savedBytes[1] == 0xBB && savedBytes[2] == 0xBF);
     }
+
+    [Fact]
+    public async Task SaveFileAsync_OversizedInvalidJson_RejectsBySizeLimitBeforeJsonValidation()
+    {
+        var hugeInvalidJson = "{ invalid json " + new string('X', ServiceConfigManager.MaxFileSizeBytes + 1024);
+        var ex = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            _manager.SaveFileAsync(_workDir, "appsettings.json", hugeInvalidJson));
+
+        Assert.Contains("2 MB", ex.Message);
+        Assert.DoesNotContain("JSON", ex.Message);
+    }
+
+    [Fact]
+    public async Task SaveFileAsync_ConcurrentSavesInSameMillisecond_DoNotCollideOnBackupNames()
+    {
+        var tasks = Enumerable.Range(1, 6).Select(i =>
+            _manager.SaveFileAsync(_workDir, $"config/concurrent_{i}.json", $"{{\"v\":{i}}}"));
+        await Task.WhenAll(tasks);
+
+        // 对同一文件并发执行多次保存（允许因目标替换竞态产生个别 UserFriendlyException，但绝不因 .bak 撞名失败）
+        var results = new List<string>();
+        var backupFilesBefore = Directory.GetFiles(_workDir, "appsettings.json.*.bak").Length;
+        for (var round = 0; round < 5; round++)
+        {
+            var r = await _manager.SaveFileAsync(_workDir, "appsettings.json", $"{{\"round\":{round}}}");
+            Assert.NotNull(r.BackupRelativePath);
+            results.Add(r.BackupRelativePath!);
+        }
+
+        Assert.Equal(5, results.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Equal(backupFilesBefore + 5, Directory.GetFiles(_workDir, "appsettings.json.*.bak").Length);
+    }
+
+    [Fact]
+    public async Task SaveFileAsync_WhenAtomicReplaceFails_CleansUpTempFileAndNewlyCreatedBackup()
+    {
+        var targetPath = Path.Combine(_workDir, "notes.txt");
+        var baksBefore = Directory.GetFiles(_workDir, "notes.txt.*.bak").Length;
+
+        // 以 FileShare.Read 独占锁定目标文件，使 File.Replace 替换失败（同时备份读取仍可打开）
+        await using (var lockStream = new FileStream(targetPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await Assert.ThrowsAsync<UserFriendlyException>(() =>
+                _manager.SaveFileAsync(_workDir, "notes.txt", "new content that cannot replace locked file"));
+        }
+
+        // 失败后不得残留临时文件 .sktmp，且本次新建的 .bak 应已自动清理
+        Assert.Empty(Directory.GetFiles(_workDir, "*.sktmp"));
+        Assert.Equal(baksBefore, Directory.GetFiles(_workDir, "notes.txt.*.bak").Length);
+        Assert.Equal("hello world", await File.ReadAllTextAsync(targetPath));
+    }
 }
