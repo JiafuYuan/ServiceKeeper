@@ -845,6 +845,11 @@ namespace Yi.Abp.Domain.Managers
             ManagedServiceEntity service,
             CancellationToken cancellationToken)
         {
+            // 升级 / 回滚停服阶段标记预期维护窗口，防止监控引擎误报为服务异常停止
+            var transitionWindow = TimeSpan.FromSeconds(
+                Math.Max(120, service.StopTimeoutSeconds + service.HealthCheckSeconds + 60));
+            _monitorStore?.MarkExpectedTransition(service.Id, transitionWindow);
+
             var statusResult = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
             var processSnapshot = _processInspector.Inspect(service.ServiceName);
             var previousPid = processSnapshot.Pid ?? service.LastPid;

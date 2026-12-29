@@ -30,6 +30,7 @@ using Volo.Abp.IO;
 using Volo.Abp.MultiTenancy;
 using Volo.Abp.Swashbuckle;
 using Yi.Abp.Application;
+using Yi.Abp.Domain.Managers;
 using Yi.Abp.Domain.Shared.Options;
 using Yi.Abp.SqlsugarCore;
 using Yi.Abp.Web.BackgroundServices;
@@ -302,7 +303,16 @@ namespace Yi.Abp.Web
             context.Services.AddAuthorization();
 
             context.Services.AddSingleton<IContentTypeProvider, FileExtensionContentTypeProvider>();
+            context.Services.AddHttpClient(NotificationHttpClientConsts.ClientName, client =>
+            {
+                client.Timeout = NotificationHttpClientConsts.DefaultTimeout;
+                client.MaxResponseContentBufferSize = NotificationHttpClientConsts.MaxResponseContentBufferSize;
+            }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+            {
+                AllowAutoRedirect = false
+            });
             context.Services.AddHostedService<ServiceMonitorHostedService>();
+            context.Services.AddHostedService<NotificationDispatchHostedService>();
             service.AddHealthChecks();
 
             Configure<AbpEndpointRouterOptions>(options =>

@@ -42,6 +42,7 @@ namespace Yi.Abp.Application.Services
         private readonly ServiceKeeperOptions _options;
         private readonly IPathGuard _pathGuard;
         private readonly IServiceMonitorStore _monitorStore;
+        private readonly IAlertDispatcher _alertDispatcher;
 
         public ManagedServiceAppService(
             ISqlSugarRepository<ManagedServiceEntity, Guid> repository,
@@ -50,7 +51,8 @@ namespace Yi.Abp.Application.Services
             ICurrentUser currentUser,
             IOptions<ServiceKeeperOptions> options,
             IPathGuard pathGuard,
-            IServiceMonitorStore monitorStore)
+            IServiceMonitorStore monitorStore,
+            IAlertDispatcher alertDispatcher)
         {
             _repository = repository;
             _nssmExecutor = nssmExecutor;
@@ -59,6 +61,7 @@ namespace Yi.Abp.Application.Services
             _options = options.Value;
             _pathGuard = pathGuard;
             _monitorStore = monitorStore;
+            _alertDispatcher = alertDispatcher;
         }
 
         [HttpGet]
@@ -288,6 +291,7 @@ namespace Yi.Abp.Application.Services
         public async Task<ServiceControlResultDto> StopAsync([FromRoute] Guid id)
         {
             var entity = await GetRequiredEntityAsync(id);
+            _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
             var cmdResult = await _nssmExecutor.StopAsync(entity.ServiceName);
             return await FinalizeControlActionAsync(entity, "Stop", cmdResult, updateStartTime: false);
         }
@@ -297,8 +301,24 @@ namespace Yi.Abp.Application.Services
         public async Task<ServiceControlResultDto> RestartAsync([FromRoute] Guid id)
         {
             var entity = await GetRequiredEntityAsync(id);
-            var cmdResult = await _nssmExecutor.RestartAsync(entity.ServiceName);
-            return await FinalizeControlActionAsync(entity, "Restart", cmdResult, updateStartTime: cmdResult.IsSuccess);
+            _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
+
+            try
+            {
+                var cmdResult = await _nssmExecutor.RestartAsync(entity.ServiceName);
+                var result = await FinalizeControlActionAsync(entity, "Restart", cmdResult, updateStartTime: cmdResult.IsSuccess);
+                if (!result.IsSuccess)
+                {
+                    await PublishRestartFailedAlertSafeAsync(entity, result.Message);
+                }
+
+                return result;
+            }
+            catch (Exception ex)
+            {
+                await PublishRestartFailedAlertSafeAsync(entity, $"重启服务发生异常：{ex.Message}");
+                throw;
+            }
         }
 
         [HttpPost("{id:guid}/uninstall")]
@@ -306,6 +326,7 @@ namespace Yi.Abp.Application.Services
         public async Task<ServiceControlResultDto> UninstallAsync([FromRoute] Guid id)
         {
             var entity = await GetRequiredEntityAsync(id);
+            _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
             var cmdResult = await _nssmExecutor.RemoveAsync(entity.ServiceName);
             return await FinalizeControlActionAsync(entity, "Uninstall", cmdResult, updateStartTime: false);
         }
@@ -320,6 +341,34 @@ namespace Yi.Abp.Application.Services
             entity.LastCheckTime = DateTime.Now;
             await _repository.UpdateAsync(entity);
             return MapToDto(entity);
+        }
+
+        private static TimeSpan ResolveExpectedMaintenanceWindow(ManagedServiceEntity entity)
+        {
+            return TimeSpan.FromSeconds(Math.Max(60, entity.StopTimeoutSeconds + 30));
+        }
+
+        private async Task PublishRestartFailedAlertSafeAsync(ManagedServiceEntity entity, string reason)
+        {
+            try
+            {
+                await _alertDispatcher.PublishEventAsync(new AlertEventPayload
+                {
+                    ServiceId = entity.Id,
+                    ServiceName = entity.ServiceName,
+                    DisplayName = entity.DisplayName,
+                    EventType = AlertEventTypeEnum.RestartFailed,
+                    Reason = reason,
+                    OccurredAt = DateTime.Now,
+                    WorkDirectory = entity.WorkDirectory,
+                    StdoutLogPath = entity.StdoutLogPath,
+                    StderrLogPath = entity.StderrLogPath
+                });
+            }
+            catch
+            {
+                // 告警发布失败绝不掩盖原始业务结果或异常
+            }
         }
 
         private async Task<ManagedServiceEntity> GetRequiredEntityAsync(Guid id)
