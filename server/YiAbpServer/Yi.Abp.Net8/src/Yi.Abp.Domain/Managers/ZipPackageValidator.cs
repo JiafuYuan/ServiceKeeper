@@ -236,18 +236,25 @@ namespace Yi.Abp.Domain.Managers
                             $"安全拦截：升级包包含 Unix 符号链接条目 \"{entry.FullName}\"，已拒绝。");
                     }
 
+                    if (IsWindowsReparsePoint(entry))
+                    {
+                        throw new UserFriendlyException(
+                            $"安全拦截：升级包包含 Windows 符号链接/重解析点条目 \"{entry.FullName}\"，已拒绝。");
+                    }
+
                     if (entry.Length < 0)
                     {
                         throw new UserFriendlyException(
                             $"安全拦截：升级包条目 \"{entry.FullName}\" 声明长度异常，已拒绝。");
                     }
 
-                    declaredBytes += entry.Length;
-                    if (declaredBytes > maxExtractedBytes)
+                    if (WouldExceedExtractedLimit(declaredBytes, entry.Length, maxExtractedBytes))
                     {
                         throw new UserFriendlyException(
                             $"安全拦截：升级包声明解压总大小超过上限（{_options.MaxExtractedSizeMb} MB），疑似 ZipBomb，已拒绝。");
                     }
+
+                    declaredBytes += entry.Length;
 
                     var rawName = entry.FullName;
                     var isDirectory = IsDirectoryEntry(rawName);
@@ -405,12 +412,13 @@ namespace Yi.Abp.Domain.Managers
                             int bytesRead;
                             while ((bytesRead = await entryStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
                             {
-                                actualExtractedBytes += bytesRead;
-                                if (actualExtractedBytes > maxExtractedBytes)
+                                if (WouldExceedExtractedLimit(actualExtractedBytes, bytesRead, maxExtractedBytes))
                                 {
                                     throw new UserFriendlyException(
                                         $"安全拦截：升级包实际解压字节数超过安全上限（{_options.MaxExtractedSizeMb} MB），疑似 ZipBomb，已立即中止解压。");
                                 }
+
+                                actualExtractedBytes += bytesRead;
 
                                 if (outStream != null)
                                 {
@@ -495,6 +503,18 @@ namespace Yi.Abp.Domain.Managers
             return unixMode == UnixSymlinkType;
         }
 
+        private static bool IsWindowsReparsePoint(ZipArchiveEntry entry)
+        {
+            return (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0;
+        }
+
+        internal static bool WouldExceedExtractedLimit(long currentBytes, long entryLength, long maxExtractedBytes)
+        {
+            return entryLength < 0
+                   || entryLength > maxExtractedBytes
+                   || currentBytes > maxExtractedBytes - entryLength;
+        }
+
         private static void AddAncestorDirectories(
             string[] segments,
             int count,
@@ -532,21 +552,7 @@ namespace Yi.Abp.Domain.Managers
             => (bytes / (1024.0 * 1024.0)).ToString("F2");
 
         private static void SafeDeleteDirectory(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-            {
-                return;
-            }
-
-            try
-            {
-                Directory.Delete(path, recursive: true);
-            }
-            catch
-            {
-                // 忽略清理异常，避免覆盖原始校验异常
-            }
-        }
+            => FileSystemCleanupHelper.SafeDeleteDirectory(path);
 
         private sealed record ParsedZipEntry(ZipArchiveEntry Entry, string[] Segments, bool IsDirectory);
 

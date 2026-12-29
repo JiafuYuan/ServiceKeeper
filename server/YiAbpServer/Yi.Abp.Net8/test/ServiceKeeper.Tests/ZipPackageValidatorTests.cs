@@ -21,16 +21,7 @@ public class ZipPackageValidatorTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(_tempDir))
-        {
-            try
-            {
-                Directory.Delete(_tempDir, recursive: true);
-            }
-            catch
-            {
-            }
-        }
+        FileSystemCleanupHelper.SafeDeleteDirectory(_tempDir);
     }
 
     private string CreateZip(string fileName, Action<ZipArchive> populate)
@@ -223,5 +214,56 @@ public class ZipPackageValidatorTests : IDisposable
 
         await Assert.ThrowsAsync<UserFriendlyException>(() => validator.ValidateAsync(corruptPath));
         await Assert.ThrowsAsync<UserFriendlyException>(() => validator.ValidateAsync(txtPath));
+    }
+
+    [Theory]
+    [InlineData(0x0400)] // FileAttributes.ReparsePoint
+    [InlineData(0x0410)] // FileAttributes.Directory | FileAttributes.ReparsePoint
+    public async Task Validate_RejectsWindowsReparsePointEntry(int reparseExternalAttributes)
+    {
+        var zipPath = CreateZip($"win-reparse-{reparseExternalAttributes:X}.zip", archive =>
+        {
+            AddTextEntry(archive, "link-win.dll", "target", reparseExternalAttributes);
+        });
+
+        var validator = new ZipPackageValidator(_pathGuard, new ServiceKeeperOptions());
+        var ex = await Assert.ThrowsAsync<UserFriendlyException>(() => validator.ValidateAsync(zipPath));
+        Assert.Contains("重解析点", ex.Message);
+    }
+
+    [Fact]
+    public void WouldExceedExtractedLimit_PreventsInt64Overflow()
+    {
+        const long max = 2L * 1024 * 1024 * 1024; // 2 GB
+
+        // 正常边界
+        Assert.False(ZipPackageValidator.WouldExceedExtractedLimit(0, max, max));
+        Assert.True(ZipPackageValidator.WouldExceedExtractedLimit(1, max, max));
+
+        // 若直接做 currentBytes + entryLength 会发生 Int64 有符号溢出回绕为负数，溢出安全实现必须返回 true
+        Assert.True(ZipPackageValidator.WouldExceedExtractedLimit(long.MaxValue - 10, 100, long.MaxValue));
+        Assert.True(ZipPackageValidator.WouldExceedExtractedLimit(100, long.MaxValue, max));
+        Assert.True(ZipPackageValidator.WouldExceedExtractedLimit(0, -1, max));
+    }
+
+    [Fact]
+    public async Task ValidateAndExtract_CleansUpReadOnlyStagingDirectoryOnFailure()
+    {
+        var corruptPath = Path.Combine(_tempDir, "bad-for-ro-staging.zip");
+        await File.WriteAllTextAsync(corruptPath, "corrupt-bytes");
+
+        var stagingDir = Path.Combine(_tempDir, "staging-with-ro");
+        var roSubDir = Path.Combine(stagingDir, "ro-sub");
+        Directory.CreateDirectory(roSubDir);
+        var roFile = Path.Combine(roSubDir, "ro.txt");
+        await File.WriteAllTextAsync(roFile, "readonly");
+        File.SetAttributes(roFile, File.GetAttributes(roFile) | FileAttributes.ReadOnly);
+        File.SetAttributes(roSubDir, File.GetAttributes(roSubDir) | FileAttributes.ReadOnly);
+
+        var validator = new ZipPackageValidator(_pathGuard, new ServiceKeeperOptions());
+        await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            validator.ValidateAndExtractAsync(corruptPath, stagingDir));
+
+        Assert.False(Directory.Exists(stagingDir));
     }
 }

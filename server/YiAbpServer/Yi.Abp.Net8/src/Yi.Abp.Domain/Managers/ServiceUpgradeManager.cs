@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -7,6 +8,7 @@ using Microsoft.Extensions.Options;
 using Volo.Abp;
 using Volo.Abp.DependencyInjection;
 using Volo.Abp.Guids;
+using Volo.Abp.Uow;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Shared.Enums;
 using Yi.Abp.Domain.Shared.Options;
@@ -101,8 +103,11 @@ namespace Yi.Abp.Domain.Managers
         private readonly ServiceKeeperOptions _options;
         private readonly IGuidGenerator _guidGenerator;
         private readonly ILogger<ServiceUpgradeManager> _logger;
+        private readonly IUnitOfWorkManager? _unitOfWorkManager;
+        private readonly IServiceMonitorStore? _monitorStore;
         private readonly TimeSpan _healthCheckPollInterval;
         private readonly TimeSpan _fileRetryDelay;
+        private readonly TimeSpan? _cleanupTimeoutOverride;
 
         [ActivatorUtilitiesConstructor]
         public ServiceUpgradeManager(
@@ -118,7 +123,9 @@ namespace Yi.Abp.Domain.Managers
             IEnumerable<IServiceUpgradeEventHandler> eventHandlers,
             IOptions<ServiceKeeperOptions> options,
             IGuidGenerator guidGenerator,
-            ILogger<ServiceUpgradeManager> logger)
+            ILogger<ServiceUpgradeManager> logger,
+            IUnitOfWorkManager unitOfWorkManager,
+            IServiceMonitorStore monitorStore)
             : this(
                 serviceRepository,
                 upgradeLogRepository,
@@ -134,6 +141,9 @@ namespace Yi.Abp.Domain.Managers
                 guidGenerator,
                 logger,
                 null,
+                null,
+                unitOfWorkManager,
+                monitorStore,
                 null)
         {
         }
@@ -153,7 +163,10 @@ namespace Yi.Abp.Domain.Managers
             IGuidGenerator guidGenerator,
             ILogger<ServiceUpgradeManager> logger,
             TimeSpan? healthCheckPollInterval = null,
-            TimeSpan? fileRetryDelay = null)
+            TimeSpan? fileRetryDelay = null,
+            IUnitOfWorkManager? unitOfWorkManager = null,
+            IServiceMonitorStore? monitorStore = null,
+            TimeSpan? cleanupTimeoutOverride = null)
         {
             _serviceRepository = serviceRepository;
             _upgradeLogRepository = upgradeLogRepository;
@@ -168,12 +181,17 @@ namespace Yi.Abp.Domain.Managers
             _options = options;
             _guidGenerator = guidGenerator;
             _logger = logger;
+            _unitOfWorkManager = unitOfWorkManager;
+            _monitorStore = monitorStore;
             _healthCheckPollInterval = healthCheckPollInterval.HasValue && healthCheckPollInterval.Value > TimeSpan.Zero
                 ? healthCheckPollInterval.Value
                 : DefaultHealthCheckPollInterval;
             _fileRetryDelay = fileRetryDelay.HasValue && fileRetryDelay.Value >= TimeSpan.Zero
                 ? fileRetryDelay.Value
                 : DefaultFileRetryDelay;
+            _cleanupTimeoutOverride = cleanupTimeoutOverride.HasValue && cleanupTimeoutOverride.Value > TimeSpan.Zero
+                ? cleanupTimeoutOverride.Value
+                : null;
         }
 
         public async Task<ServiceUpgradeLogEntity> UpgradeAsync(
@@ -223,139 +241,207 @@ namespace Yi.Abp.Domain.Managers
             var hasModifiedLiveDir = false;
             var failedAtPending = false;
             var autoRollbackEnabled = request.AutoRollbackOnFailOverride ?? service.AutoRollbackOnFail;
+            int? livePid = null;
+            var pipelineSucceeded = false;
 
             try
             {
-                await _upgradeLogRepository.InsertAsync(log);
-
-                // 阶段 1：Pending - 校验升级包并解压至 staging
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验升级包并解压", async () =>
+                try
                 {
-                    var extractResult = await _packageValidator.ValidateAndExtractAsync(
-                        request.PackageZipPath,
-                        stagingDir,
-                        request.StripTopLevelDirectory,
-                        cancellationToken);
+                    await InsertLogInShortUowAsync(log);
 
-                    log.PackageSizeBytes = extractResult.SizeBytes;
-                    log.PackageSha256 = extractResult.Sha256;
-                    if (string.IsNullOrWhiteSpace(log.PackageFileName))
+                    // 阶段 1：Pending - 校验升级包并解压至 staging
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验升级包并解压", async () =>
                     {
-                        log.PackageFileName = extractResult.FileName;
-                    }
+                        var extractResult = await _packageValidator.ValidateAndExtractAsync(
+                            request.PackageZipPath,
+                            stagingDir,
+                            request.StripTopLevelDirectory,
+                            cancellationToken);
 
-                    var stripHint = extractResult.StripTopLevelApplied ? "（已自动剥离单层顶层目录）" : string.Empty;
-                    return $"校验通过并解压 {extractResult.FileEntryCount} 个文件至暂存目录{stripHint}，SHA256={extractResult.Sha256[..12]}...";
-                }, onFailure: () => failedAtPending = true);
+                        log.PackageSizeBytes = extractResult.SizeBytes;
+                        log.PackageSha256 = extractResult.Sha256;
+                        if (string.IsNullOrWhiteSpace(log.PackageFileName))
+                        {
+                            log.PackageFileName = extractResult.FileName;
+                        }
 
-                // 阶段 2：Stopping - 停服并轮询确认进程退出与文件锁释放
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
-                {
-                    return await StopAndConfirmUnlockedAsync(service, cancellationToken);
-                });
+                        var stripHint = extractResult.StripTopLevelApplied ? "（已自动剥离单层顶层目录）" : string.Empty;
+                        return $"校验通过并解压 {extractResult.FileEntryCount} 个文件至暂存目录{stripHint}，SHA256={extractResult.Sha256[..12]}...";
+                    }, onFailure: () => failedAtPending = true);
 
-                // 阶段 3：BackingUp - 生成日期备份
-                await RunStepAsync(log, steps, UpgradeStatusEnum.BackingUp, "创建现网日期备份", async () =>
-                {
-                    backupInfo = await _backupManager.CreateBackupAsync(service, cancellationToken);
-                    log.BackupPath = backupInfo.RelativePath;
-                    return $"备份已生成：{backupInfo.RelativePath}（{backupInfo.FileCount} 个文件，{backupInfo.ArchiveSizeBytes} 字节）";
-                });
-
-                // 阶段 4：Deploying - 按保留白名单差异替换程序文件
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "按保留白名单部署新版本文件", async () =>
-                {
-                    hasModifiedLiveDir = true;
-                    var deploySummary = await DeployFromStagingAsync(
-                        normalizedWorkDir,
-                        stagingDir,
-                        service.PreservePatternsJson,
-                        preserveExistingFiles: true,
-                        savePreservedAsNew: true,
-                        skippedFiles,
-                        cancellationToken);
-
-                    log.SkippedFilesJson = SerializeJson(skippedFiles);
-                    return $"已清理旧文件 {deploySummary.DeletedFiles} 个、部署新文件 {deploySummary.CopiedFiles} 个、保留现网文件并另存 .new {deploySummary.PreservedSavedAsNew} 个、补建缺失保留文件 {deploySummary.CreatedMissingPreserved} 个。";
-                });
-
-                // 阶段 5：Starting - 启动服务
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
-                {
-                    var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
-                    if (!startResult.IsSuccess)
+                    // 阶段 2：Stopping - 停服并轮询确认进程退出与文件锁释放
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
                     {
-                        var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
-                            ? startResult.ErrorMessage
-                            : $"ExitCode={startResult.ExitCode}";
-                        throw new InvalidOperationException($"启动服务失败：{detail}");
+                        return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                    });
+
+                    // 阶段 3：BackingUp - 生成日期备份
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.BackingUp, "创建现网日期备份", async () =>
+                    {
+                        backupInfo = await _backupManager.CreateBackupAsync(service, cancellationToken);
+                        log.BackupPath = backupInfo.RelativePath;
+                        return $"备份已生成：{backupInfo.RelativePath}（{backupInfo.FileCount} 个文件，{backupInfo.ArchiveSizeBytes} 字节）";
+                    });
+
+                    // 阶段 4：Deploying - 按保留白名单差异替换程序文件
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "按保留白名单部署新版本文件", async () =>
+                    {
+                        hasModifiedLiveDir = true;
+                        var deploySummary = await DeployFromStagingAsync(
+                            normalizedWorkDir,
+                            stagingDir,
+                            service.PreservePatternsJson,
+                            preserveExistingFiles: true,
+                            savePreservedAsNew: true,
+                            skippedFiles,
+                            cancellationToken);
+
+                        log.SkippedFilesJson = SerializeJson(skippedFiles);
+                        return $"已清理旧文件 {deploySummary.DeletedFiles} 个、部署新文件 {deploySummary.CopiedFiles} 个、保留现网文件并另存 .new {deploySummary.PreservedSavedAsNew} 个、补建缺失保留文件 {deploySummary.CreatedMissingPreserved} 个。";
+                    });
+
+                    // 阶段 5：Starting - 启动服务
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
+                    {
+                        var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                        if (!startResult.IsSuccess)
+                        {
+                            var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
+                                ? startResult.ErrorMessage
+                                : $"ExitCode={startResult.ExitCode}";
+                            throw new InvalidOperationException($"启动服务失败：{detail}");
+                        }
+
+                        return "NSSM 启动命令执行成功。";
+                    });
+
+                    // 阶段 6：HealthChecking - 健康观察窗口
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "健康检查观察窗口", async () =>
+                    {
+                        var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
+                        livePid = healthResult.LivePid;
+                        return healthResult.Message;
+                    });
+
+                    pipelineSucceeded = true;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "托管服务升级失败：{ServiceName}，阶段：{Status}", service.ServiceName, log.Status);
+                    log.ErrorMessage = ex.Message;
+
+                    // 使用独立超时令牌隔离客户端断连/外部取消，确保自动回滚与失败日志完整闭环
+                    using var cleanupCts = CreateCleanupCts(service);
+                    var cleanupToken = cleanupCts.Token;
+
+                    if (autoRollbackEnabled && backupInfo != null && hasModifiedLiveDir)
+                    {
+                        var autoRollbackResult = await TryExecuteAutoRollbackAsync(
+                            service,
+                            normalizedWorkDir,
+                            backupInfo,
+                            log,
+                            steps,
+                            cleanupToken);
+
+                        sw.Stop();
+                        var now = DateTime.Now;
+                        log.FinishedAt = now;
+                        log.DurationMs = sw.ElapsedMilliseconds;
+                        log.StepsLogJson = SerializeJson(steps);
+                        log.SkippedFilesJson = SerializeJson(skippedFiles);
+                        log.LastModificationTime = now;
+                        log.LastModifierId = request.OperatorId;
+
+                        if (autoRollbackResult.IsSuccess)
+                        {
+                            log.Status = UpgradeStatusEnum.RolledBack;
+                            log.AutoRolledBack = true;
+
+                            try
+                            {
+                                await UpdateLogInShortUowAsync(log);
+                            }
+                            catch (Exception logEx)
+                            {
+                                _logger.LogError(
+                                    logEx,
+                                    "托管服务 {ServiceName} 自动回滚成功，但更新审计日志失败。",
+                                    service.ServiceName);
+                            }
+
+                            try
+                            {
+                                await UpdateServiceMetadataAfterAutoRollbackAsync(
+                                    service,
+                                    autoRollbackResult.LivePid,
+                                    now,
+                                    request.OperatorId);
+                                SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, autoRollbackResult.LivePid, now);
+                            }
+                            catch (Exception metaEx)
+                            {
+                                _logger.LogError(
+                                    metaEx,
+                                    "托管服务 {ServiceName} 自动回滚成功，但回写服务状态失败。",
+                                    service.ServiceName);
+                            }
+
+                            await NotifyEventAsync(
+                                BuildEvent(log, service),
+                                (handler, evt, ct) => handler.OnRollbackTriggeredAsync(evt, ct),
+                                cleanupToken);
+
+                            return log;
+                        }
                     }
-
-                    return "NSSM 启动命令执行成功。";
-                });
-
-                // 阶段 6：HealthChecking - 健康观察窗口
-                int? livePid = null;
-                await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "健康检查观察窗口", async () =>
-                {
-                    var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
-                    livePid = healthResult.LivePid;
-                    return healthResult.Message;
-                });
-
-                // 全部阶段成功
-                sw.Stop();
-                var now = DateTime.Now;
-                if (!string.IsNullOrWhiteSpace(log.TargetVersion))
-                {
-                    service.CurrentVersion = log.TargetVersion;
-                }
-
-                service.LastKnownStatus = ServiceStatusEnum.Running;
-                service.LastStartTime = now;
-                service.LastCheckTime = now;
-                if (livePid.HasValue)
-                {
-                    service.LastPid = livePid;
-                }
-
-                service.LastModificationTime = now;
-                service.LastModifierId = request.OperatorId;
-                await _serviceRepository.UpdateAsync(service);
-
-                log.Status = UpgradeStatusEnum.Succeeded;
-                log.FinishedAt = now;
-                log.DurationMs = sw.ElapsedMilliseconds;
-                log.StepsLogJson = SerializeJson(steps);
-                log.SkippedFilesJson = SerializeJson(skippedFiles);
-                log.LastModificationTime = now;
-                log.LastModifierId = request.OperatorId;
-                await _upgradeLogRepository.UpdateAsync(log);
-
-                await NotifyEventAsync(
-                    BuildEvent(log, service),
-                    (handler, evt, ct) => handler.OnUpgradeCompletedAsync(evt, ct),
-                    cancellationToken);
-
-                return log;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "托管服务升级失败：{ServiceName}，阶段：{Status}", service.ServiceName, log.Status);
-                log.ErrorMessage = ex.Message;
-
-                if (autoRollbackEnabled && backupInfo != null && hasModifiedLiveDir)
-                {
-                    var autoRollbackOk = await TryExecuteAutoRollbackAsync(
-                        service,
-                        normalizedWorkDir,
-                        backupInfo,
-                        log,
-                        steps,
-                        cancellationToken);
 
                     sw.Stop();
+                    var failTime = DateTime.Now;
+                    log.Status = UpgradeStatusEnum.Failed;
+                    log.AutoRolledBack = false;
+                    log.FinishedAt = failTime;
+                    log.DurationMs = sw.ElapsedMilliseconds;
+                    log.StepsLogJson = SerializeJson(steps);
+                    log.SkippedFilesJson = SerializeJson(skippedFiles);
+                    log.LastModificationTime = failTime;
+                    log.LastModifierId = request.OperatorId;
+
+                    try
+                    {
+                        await UpdateLogInShortUowAsync(log);
+                    }
+                    catch (Exception logEx)
+                    {
+                        _logger.LogError(
+                            logEx,
+                            "托管服务 {ServiceName} 升级失败后回写失败审计日志异常。",
+                            service.ServiceName);
+                    }
+
+                    await RefreshServiceStatusAfterFailureAsync(service, request.OperatorId, cleanupToken);
+
+                    await NotifyEventAsync(
+                        BuildEvent(log, service),
+                        (handler, evt, ct) => handler.OnUpgradeFailedAsync(evt, ct),
+                        cleanupToken);
+
+                    if (failedAtPending && ex is UserFriendlyException)
+                    {
+                        throw;
+                    }
+
+                    return log;
+                }
+
+                // 架构隔离：6 阶段全部通过并完成健康观察后的最终元数据/日志收尾，
+                // 彻底位于可触发自动回滚的 try/catch 之外——绝不允许因数据库收尾异常回滚健康新版本。
+                if (pipelineSucceeded)
+                {
+                    sw.Stop();
                     var now = DateTime.Now;
+                    log.Status = UpgradeStatusEnum.Succeeded;
                     log.FinishedAt = now;
                     log.DurationMs = sw.ElapsedMilliseconds;
                     log.StepsLogJson = SerializeJson(steps);
@@ -363,50 +449,42 @@ namespace Yi.Abp.Domain.Managers
                     log.LastModificationTime = now;
                     log.LastModifierId = request.OperatorId;
 
-                    if (autoRollbackOk)
+                    try
                     {
-                        log.Status = UpgradeStatusEnum.RolledBack;
-                        log.AutoRolledBack = true;
-                        await _upgradeLogRepository.UpdateAsync(log);
-
-                        service.LastKnownStatus = ServiceStatusEnum.Running;
-                        service.LastStartTime = now;
-                        service.LastCheckTime = now;
-                        service.LastModificationTime = now;
-                        service.LastModifierId = request.OperatorId;
-                        await _serviceRepository.UpdateAsync(service);
-
-                        await NotifyEventAsync(
-                            BuildEvent(log, service),
-                            (handler, evt, ct) => handler.OnRollbackTriggeredAsync(evt, ct),
-                            cancellationToken);
-
-                        return log;
+                        await UpdateServiceMetadataAfterSuccessAsync(
+                            service,
+                            log.TargetVersion,
+                            ServiceStatusEnum.Running,
+                            livePid,
+                            now,
+                            request.OperatorId);
+                        SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, livePid, now);
                     }
-                }
+                    catch (Exception metaEx)
+                    {
+                        _logger.LogError(
+                            metaEx,
+                            "托管服务 {ServiceName} 新版本已健康运行，但回写服务元数据失败（已隔离，不触发回滚）。",
+                            service.ServiceName);
+                    }
 
-                sw.Stop();
-                var failTime = DateTime.Now;
-                log.Status = UpgradeStatusEnum.Failed;
-                log.AutoRolledBack = false;
-                log.FinishedAt = failTime;
-                log.DurationMs = sw.ElapsedMilliseconds;
-                log.StepsLogJson = SerializeJson(steps);
-                log.SkippedFilesJson = SerializeJson(skippedFiles);
-                log.LastModificationTime = failTime;
-                log.LastModifierId = request.OperatorId;
-                await _upgradeLogRepository.UpdateAsync(log);
+                    try
+                    {
+                        await UpdateLogInShortUowAsync(log);
+                    }
+                    catch (Exception logEx)
+                    {
+                        _logger.LogError(
+                            logEx,
+                            "托管服务 {ServiceName} 新版本已健康运行，但回写成功审计日志失败（已隔离，不触发回滚）。",
+                            service.ServiceName);
+                    }
 
-                await RefreshServiceStatusAfterFailureAsync(service, request.OperatorId, cancellationToken);
-
-                await NotifyEventAsync(
-                    BuildEvent(log, service),
-                    (handler, evt, ct) => handler.OnUpgradeFailedAsync(evt, ct),
-                    cancellationToken);
-
-                if (failedAtPending && ex is UserFriendlyException)
-                {
-                    throw;
+                    using var notifyCts = CreateCleanupCts(service);
+                    await NotifyEventAsync(
+                        BuildEvent(log, service),
+                        (handler, evt, ct) => handler.OnUpgradeCompletedAsync(evt, ct),
+                        notifyCts.Token);
                 }
 
                 return log;
@@ -486,127 +564,163 @@ namespace Yi.Abp.Domain.Managers
                 CreationTime = DateTime.Now
             };
 
+            int? livePid = null;
+            var pipelineSucceeded = false;
+
             try
             {
-                await _upgradeLogRepository.InsertAsync(log);
-
-                // 1. 校验并安全解压历史备份包
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验并解压历史备份包", async () =>
+                try
                 {
-                    var extractResult = await _packageValidator.ValidateAndExtractAsync(
-                        verifiedBackup.ArchiveFullPath,
-                        stagingDir,
-                        stripTopLevelDirectory: false,
-                        cancellationToken);
+                    await InsertLogInShortUowAsync(log);
 
-                    return $"历史备份 \"{verifiedBackup.BackupId}\" SHA256 校验通过并解压 {extractResult.FileEntryCount} 个文件。";
-                });
-
-                // 2. 停服并确认文件锁释放
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
-                {
-                    return await StopAndConfirmUnlockedAsync(service, cancellationToken);
-                });
-
-                // 3. 部署还原历史备份文件
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "还原历史备份文件", async () =>
-                {
-                    var deploySummary = await DeployFromStagingAsync(
-                        normalizedWorkDir,
-                        stagingDir,
-                        service.PreservePatternsJson,
-                        preserveExistingFiles: !request.RestorePreservedFiles,
-                        savePreservedAsNew: false,
-                        skippedFiles,
-                        cancellationToken);
-
-                    log.SkippedFilesJson = SerializeJson(skippedFiles);
-                    var preserveNote = request.RestorePreservedFiles
-                        ? "（已勾选同时还原保留配置文件）"
-                        : $"（已跳过保护现网保留文件 {deploySummary.PreservedSkipped} 个）";
-                    return $"已清理文件 {deploySummary.DeletedFiles} 个、还原文件 {deploySummary.CopiedFiles} 个{preserveNote}。";
-                });
-
-                // 4. 启动服务
-                await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
-                {
-                    var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
-                    if (!startResult.IsSuccess)
+                    // 1. 校验并安全解压历史备份包（支持 0 文件空目录备份）
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验并解压历史备份包", async () =>
                     {
-                        var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
-                            ? startResult.ErrorMessage
-                            : $"ExitCode={startResult.ExitCode}";
-                        throw new InvalidOperationException($"回滚后启动服务失败：{detail}");
+                        var (fileCount, isEmptyBackup) = await ExtractBackupToStagingAsync(
+                            verifiedBackup,
+                            stagingDir,
+                            cancellationToken);
+
+                        return isEmptyBackup
+                            ? $"历史备份 \"{verifiedBackup.BackupId}\" 为空目录备份（0 个文件），SHA256 校验通过，将清理新增非保留文件。"
+                            : $"历史备份 \"{verifiedBackup.BackupId}\" SHA256 校验通过并解压 {fileCount} 个文件。";
+                    });
+
+                    // 2. 停服并确认文件锁释放
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
+                    {
+                        return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                    });
+
+                    // 3. 部署还原历史备份文件
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "还原历史备份文件", async () =>
+                    {
+                        var deploySummary = await DeployFromStagingAsync(
+                            normalizedWorkDir,
+                            stagingDir,
+                            service.PreservePatternsJson,
+                            preserveExistingFiles: !request.RestorePreservedFiles,
+                            savePreservedAsNew: false,
+                            skippedFiles,
+                            cancellationToken);
+
+                        log.SkippedFilesJson = SerializeJson(skippedFiles);
+                        var preserveNote = request.RestorePreservedFiles
+                            ? "（已勾选同时还原保留配置文件）"
+                            : $"（已跳过保护现网保留文件 {deploySummary.PreservedSkipped} 个）";
+                        return $"已清理文件 {deploySummary.DeletedFiles} 个、还原文件 {deploySummary.CopiedFiles} 个{preserveNote}。";
+                    });
+
+                    // 4. 启动服务
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
+                    {
+                        var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                        if (!startResult.IsSuccess)
+                        {
+                            var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
+                                ? startResult.ErrorMessage
+                                : $"ExitCode={startResult.ExitCode}";
+                            throw new InvalidOperationException($"回滚后启动服务失败：{detail}");
+                        }
+
+                        return "NSSM 启动命令执行成功。";
+                    });
+
+                    // 5. 健康观察
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "回滚后健康检查观察", async () =>
+                    {
+                        var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
+                        livePid = healthResult.LivePid;
+                        return healthResult.Message;
+                    });
+
+                    pipelineSucceeded = true;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "托管服务一键回滚失败：{ServiceName}，备份：{BackupId}", service.ServiceName, request.BackupId);
+                    sw.Stop();
+                    var now = DateTime.Now;
+                    log.Status = UpgradeStatusEnum.Failed;
+                    log.ErrorMessage = ex.Message;
+                    log.FinishedAt = now;
+                    log.DurationMs = sw.ElapsedMilliseconds;
+                    log.StepsLogJson = SerializeJson(steps);
+                    log.SkippedFilesJson = SerializeJson(skippedFiles);
+                    log.LastModificationTime = now;
+                    log.LastModifierId = request.OperatorId;
+
+                    try
+                    {
+                        await UpdateLogInShortUowAsync(log);
+                    }
+                    catch (Exception logEx)
+                    {
+                        _logger.LogError(logEx, "托管服务 {ServiceName} 回滚失败后回写审计日志异常。", service.ServiceName);
                     }
 
-                    return "NSSM 启动命令执行成功。";
-                });
+                    using var cleanupCts = CreateCleanupCts(service);
+                    var cleanupToken = cleanupCts.Token;
 
-                // 5. 健康观察
-                int? livePid = null;
-                await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "回滚后健康检查观察", async () =>
-                {
-                    var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
-                    livePid = healthResult.LivePid;
-                    return healthResult.Message;
-                });
+                    await RefreshServiceStatusAfterFailureAsync(service, request.OperatorId, cleanupToken);
 
-                sw.Stop();
-                var now = DateTime.Now;
-                if (!string.IsNullOrWhiteSpace(verifiedBackup.Manifest?.Version))
-                {
-                    service.CurrentVersion = verifiedBackup.Manifest!.Version;
+                    await NotifyEventAsync(
+                        BuildEvent(log, service),
+                        (handler, evt, ct) => handler.OnUpgradeFailedAsync(evt, ct),
+                        cleanupToken);
+
+                    return log;
                 }
 
-                service.LastKnownStatus = ServiceStatusEnum.Running;
-                service.LastStartTime = now;
-                service.LastCheckTime = now;
-                if (livePid.HasValue)
+                if (pipelineSucceeded)
                 {
-                    service.LastPid = livePid;
+                    sw.Stop();
+                    var now = DateTime.Now;
+                    log.Status = UpgradeStatusEnum.Succeeded;
+                    log.FinishedAt = now;
+                    log.DurationMs = sw.ElapsedMilliseconds;
+                    log.StepsLogJson = SerializeJson(steps);
+                    log.SkippedFilesJson = SerializeJson(skippedFiles);
+                    log.LastModificationTime = now;
+                    log.LastModifierId = request.OperatorId;
+
+                    try
+                    {
+                        await UpdateServiceMetadataAfterSuccessAsync(
+                            service,
+                            verifiedBackup.Manifest?.Version,
+                            ServiceStatusEnum.Running,
+                            livePid,
+                            now,
+                            request.OperatorId);
+                        SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, livePid, now);
+                    }
+                    catch (Exception metaEx)
+                    {
+                        _logger.LogError(
+                            metaEx,
+                            "托管服务 {ServiceName} 回滚已健康运行，但回写服务元数据失败（已隔离）。",
+                            service.ServiceName);
+                    }
+
+                    try
+                    {
+                        await UpdateLogInShortUowAsync(log);
+                    }
+                    catch (Exception logEx)
+                    {
+                        _logger.LogError(
+                            logEx,
+                            "托管服务 {ServiceName} 回滚已健康运行，但回写审计日志失败（已隔离）。",
+                            service.ServiceName);
+                    }
+
+                    using var notifyCts = CreateCleanupCts(service);
+                    await NotifyEventAsync(
+                        BuildEvent(log, service),
+                        (handler, evt, ct) => handler.OnRollbackTriggeredAsync(evt, ct),
+                        notifyCts.Token);
                 }
-
-                service.LastModificationTime = now;
-                service.LastModifierId = request.OperatorId;
-                await _serviceRepository.UpdateAsync(service);
-
-                log.Status = UpgradeStatusEnum.Succeeded;
-                log.FinishedAt = now;
-                log.DurationMs = sw.ElapsedMilliseconds;
-                log.StepsLogJson = SerializeJson(steps);
-                log.SkippedFilesJson = SerializeJson(skippedFiles);
-                log.LastModificationTime = now;
-                log.LastModifierId = request.OperatorId;
-                await _upgradeLogRepository.UpdateAsync(log);
-
-                await NotifyEventAsync(
-                    BuildEvent(log, service),
-                    (handler, evt, ct) => handler.OnRollbackTriggeredAsync(evt, ct),
-                    cancellationToken);
-
-                return log;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "托管服务一键回滚失败：{ServiceName}，备份：{BackupId}", service.ServiceName, request.BackupId);
-                sw.Stop();
-                var now = DateTime.Now;
-                log.Status = UpgradeStatusEnum.Failed;
-                log.ErrorMessage = ex.Message;
-                log.FinishedAt = now;
-                log.DurationMs = sw.ElapsedMilliseconds;
-                log.StepsLogJson = SerializeJson(steps);
-                log.SkippedFilesJson = SerializeJson(skippedFiles);
-                log.LastModificationTime = now;
-                log.LastModifierId = request.OperatorId;
-                await _upgradeLogRepository.UpdateAsync(log);
-
-                await RefreshServiceStatusAfterFailureAsync(service, request.OperatorId, cancellationToken);
-
-                await NotifyEventAsync(
-                    BuildEvent(log, service),
-                    (handler, evt, ct) => handler.OnUpgradeFailedAsync(evt, ct),
-                    cancellationToken);
 
                 return log;
             }
@@ -617,7 +731,7 @@ namespace Yi.Abp.Domain.Managers
             }
         }
 
-        private async Task<bool> TryExecuteAutoRollbackAsync(
+        private async Task<(bool IsSuccess, int? LivePid, string? ErrorMessage)> TryExecuteAutoRollbackAsync(
             ManagedServiceEntity service,
             string normalizedWorkDir,
             ServiceBackupInfo backupInfo,
@@ -627,6 +741,7 @@ namespace Yi.Abp.Domain.Managers
         {
             var rollbackStaging = BuildStagingDirectory($"{log.Id:N}_autorollback");
             var rollbackSkipped = new List<SkippedPreserveFileRecord>();
+            int? livePid = null;
             try
             {
                 await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Extract", "自动回滚 - 校验并解压本次备份", async () =>
@@ -635,12 +750,13 @@ namespace Yi.Abp.Domain.Managers
                         service.ServiceName,
                         backupInfo.BackupId,
                         cancellationToken);
-                    var extract = await _packageValidator.ValidateAndExtractAsync(
-                        verified.ArchiveFullPath,
+                    var (fileCount, isEmptyBackup) = await ExtractBackupToStagingAsync(
+                        verified,
                         rollbackStaging,
-                        stripTopLevelDirectory: false,
                         cancellationToken);
-                    return $"已校验并解压本次备份 \"{backupInfo.BackupId}\"（{extract.FileEntryCount} 个文件）。";
+                    return isEmptyBackup
+                        ? $"本次备份 \"{backupInfo.BackupId}\" 为空目录备份（0 个文件），SHA256 校验通过，将清理新增非保留文件。"
+                        : $"已校验并解压本次备份 \"{backupInfo.BackupId}\"（{fileCount} 个文件）。";
                 });
 
                 await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Stop", "自动回滚 - 停服与解文件锁确认", async () =>
@@ -658,7 +774,7 @@ namespace Yi.Abp.Domain.Managers
                         savePreservedAsNew: false,
                         rollbackSkipped,
                         cancellationToken);
-                    return $"已还原旧版本文件 {summary.CopiedFiles} 个，保护现网保留文件 {summary.PreservedSkipped} 个。";
+                    return $"已清理新增文件 {summary.DeletedFiles} 个、还原旧版本文件 {summary.CopiedFiles} 个，保护现网保留文件 {summary.PreservedSkipped} 个。";
                 });
 
                 await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Start", "自动回滚 - 重新启动服务", async () =>
@@ -675,20 +791,53 @@ namespace Yi.Abp.Domain.Managers
                 await RunAutoRollbackSubStepAsync(steps, "AutoRollback:HealthCheck", "自动回滚 - 健康观察确认", async () =>
                 {
                     var health = await VerifyServiceHealthyAsync(service, cancellationToken);
+                    livePid = health.LivePid;
                     return health.Message;
                 });
 
-                return true;
+                return (true, livePid, null);
             }
             catch (Exception rbEx)
             {
                 _logger.LogError(rbEx, "托管服务自动回滚失败：{ServiceName}，备份：{BackupId}", service.ServiceName, backupInfo.BackupId);
                 log.ErrorMessage = $"{log.ErrorMessage}；自动回滚失败：{rbEx.Message}";
-                return false;
+                return (false, null, rbEx.Message);
             }
             finally
             {
                 SafeDeleteDirectory(rollbackStaging);
+            }
+        }
+
+        private async Task<(int FileCount, bool IsEmptyBackup)> ExtractBackupToStagingAsync(
+            VerifiedBackupArchive verifiedBackup,
+            string stagingDirectory,
+            CancellationToken cancellationToken)
+        {
+            if (verifiedBackup.Manifest?.FileCount == 0 && IsVerifiedEmptyZipArchive(verifiedBackup.ArchiveFullPath))
+            {
+                Directory.CreateDirectory(stagingDirectory);
+                return (0, true);
+            }
+
+            var extractResult = await _packageValidator.ValidateAndExtractAsync(
+                verifiedBackup.ArchiveFullPath,
+                stagingDirectory,
+                stripTopLevelDirectory: false,
+                cancellationToken);
+            return (extractResult.FileEntryCount, false);
+        }
+
+        private static bool IsVerifiedEmptyZipArchive(string archiveFullPath)
+        {
+            try
+            {
+                using var archive = ZipFile.OpenRead(archiveFullPath);
+                return archive.Entries.Count == 0;
+            }
+            catch (InvalidDataException)
+            {
+                throw new UserFriendlyException("历史备份归档不是有效的 ZIP 文件或已损坏，无法回滚。");
             }
         }
 
@@ -1016,6 +1165,17 @@ namespace Yi.Abp.Domain.Managers
                         return;
                     }
 
+                    var attrs = File.GetAttributes(fullPath);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return;
+                    }
+
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(fullPath, attrs & ~FileAttributes.ReadOnly);
+                    }
+
                     Directory.Delete(fullPath, recursive: false);
                     return;
                 }
@@ -1073,7 +1233,7 @@ namespace Yi.Abp.Domain.Managers
             Action? onFailure = null)
         {
             log.Status = stage;
-            await _upgradeLogRepository.UpdateAsync(log);
+            await UpdateLogInShortUowAsync(log);
 
             var record = new UpgradeStepRecord
             {
@@ -1089,7 +1249,7 @@ namespace Yi.Abp.Domain.Managers
                 record.FinishedAt = DateTime.Now;
                 steps.Add(record);
                 log.StepsLogJson = SerializeJson(steps);
-                await _upgradeLogRepository.UpdateAsync(log);
+                await UpdateLogInShortUowAsync(log);
             }
             catch (Exception ex)
             {
@@ -1100,6 +1260,195 @@ namespace Yi.Abp.Domain.Managers
                 steps.Add(record);
                 log.StepsLogJson = SerializeJson(steps);
                 throw;
+            }
+        }
+
+        private async Task ExecuteInShortUowAsync(Func<Task> action)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                await action();
+                return;
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            await action();
+            await uow.CompleteAsync(CancellationToken.None);
+        }
+
+        private Task InsertLogInShortUowAsync(ServiceUpgradeLogEntity log)
+        {
+            return ExecuteInShortUowAsync(async () =>
+            {
+                await _upgradeLogRepository.InsertAsync(log);
+            });
+        }
+
+        private Task UpdateLogInShortUowAsync(ServiceUpgradeLogEntity log)
+        {
+            return ExecuteInShortUowAsync(async () =>
+            {
+                var db = await _upgradeLogRepository.GetDbContextAsync();
+                await db.Updateable<ServiceUpgradeLogEntity>()
+                    .SetColumns(x => x.PackageFileName == log.PackageFileName)
+                    .SetColumns(x => x.PackageSizeBytes == log.PackageSizeBytes)
+                    .SetColumns(x => x.PackageSha256 == log.PackageSha256)
+                    .SetColumns(x => x.TargetVersion == log.TargetVersion)
+                    .SetColumns(x => x.BackupPath == log.BackupPath)
+                    .SetColumns(x => x.Status == log.Status)
+                    .SetColumns(x => x.StepsLogJson == log.StepsLogJson)
+                    .SetColumns(x => x.SkippedFilesJson == log.SkippedFilesJson)
+                    .SetColumns(x => x.ErrorMessage == log.ErrorMessage)
+                    .SetColumns(x => x.AutoRolledBack == log.AutoRolledBack)
+                    .SetColumns(x => x.FinishedAt == log.FinishedAt)
+                    .SetColumns(x => x.DurationMs == log.DurationMs)
+                    .SetColumns(x => x.LastModificationTime == log.LastModificationTime)
+                    .SetColumns(x => x.LastModifierId == log.LastModifierId)
+                    .Where(x => x.Id == log.Id)
+                    .ExecuteCommandAsync();
+            });
+        }
+
+        private Task UpdateServiceMetadataAfterSuccessAsync(
+            ManagedServiceEntity service,
+            string? targetVersion,
+            ServiceStatusEnum status,
+            int? livePid,
+            DateTime now,
+            Guid? operatorId)
+        {
+            var hasNewVersion = !string.IsNullOrWhiteSpace(targetVersion);
+            if (hasNewVersion)
+            {
+                service.CurrentVersion = targetVersion;
+            }
+
+            service.LastKnownStatus = status;
+            service.LastStartTime = now;
+            service.LastCheckTime = now;
+            if (livePid.HasValue)
+            {
+                service.LastPid = livePid;
+            }
+
+            service.LastModificationTime = now;
+            service.LastModifierId = operatorId;
+
+            return ExecuteInShortUowAsync(async () =>
+            {
+                var db = await _serviceRepository.GetDbContextAsync();
+                var updateable = db.Updateable<ManagedServiceEntity>()
+                    .SetColumns(x => x.LastKnownStatus == status)
+                    .SetColumns(x => x.LastStartTime == now)
+                    .SetColumns(x => x.LastCheckTime == now)
+                    .SetColumns(x => x.LastModificationTime == now)
+                    .SetColumns(x => x.LastModifierId == operatorId);
+
+                if (hasNewVersion)
+                {
+                    updateable = updateable.SetColumns(x => x.CurrentVersion == targetVersion);
+                }
+
+                if (livePid.HasValue)
+                {
+                    updateable = updateable.SetColumns(x => x.LastPid == livePid);
+                }
+
+                await updateable
+                    .Where(x => x.Id == service.Id && !x.IsDeleted)
+                    .ExecuteCommandAsync();
+            });
+        }
+
+        private Task UpdateServiceMetadataAfterAutoRollbackAsync(
+            ManagedServiceEntity service,
+            int? livePid,
+            DateTime now,
+            Guid? operatorId)
+        {
+            service.LastKnownStatus = ServiceStatusEnum.Running;
+            service.LastStartTime = now;
+            service.LastCheckTime = now;
+            if (livePid.HasValue)
+            {
+                service.LastPid = livePid;
+            }
+
+            service.LastModificationTime = now;
+            service.LastModifierId = operatorId;
+
+            return ExecuteInShortUowAsync(async () =>
+            {
+                var db = await _serviceRepository.GetDbContextAsync();
+                var updateable = db.Updateable<ManagedServiceEntity>()
+                    .SetColumns(x => x.LastKnownStatus == ServiceStatusEnum.Running)
+                    .SetColumns(x => x.LastStartTime == now)
+                    .SetColumns(x => x.LastCheckTime == now)
+                    .SetColumns(x => x.LastModificationTime == now)
+                    .SetColumns(x => x.LastModifierId == operatorId);
+
+                if (livePid.HasValue)
+                {
+                    updateable = updateable.SetColumns(x => x.LastPid == livePid);
+                }
+
+                await updateable
+                    .Where(x => x.Id == service.Id && !x.IsDeleted)
+                    .ExecuteCommandAsync();
+            });
+        }
+
+        private CancellationTokenSource CreateCleanupCts(ManagedServiceEntity service)
+        {
+            var timeout = _cleanupTimeoutOverride
+                ?? TimeSpan.FromSeconds(Math.Max(30, service.StopTimeoutSeconds + service.HealthCheckSeconds + 30));
+            return new CancellationTokenSource(timeout);
+        }
+
+        private void SyncMonitorStoreSnapshot(
+            ManagedServiceEntity service,
+            ServiceStatusEnum status,
+            int? livePid,
+            DateTime now,
+            string? lastError = null)
+        {
+            if (_monitorStore == null)
+            {
+                return;
+            }
+
+            try
+            {
+                var existing = _monitorStore.GetSnapshot(service.Id);
+                var previousStatus = existing?.Status;
+                var statusChanged = previousStatus.HasValue && previousStatus.Value != status;
+                var effectivePid = status == ServiceStatusEnum.Running
+                    ? (livePid ?? existing?.Pid)
+                    : null;
+
+                _monitorStore.UpsertSnapshot(new ServiceMonitorSnapshot
+                {
+                    ServiceId = service.Id,
+                    ServiceName = service.ServiceName,
+                    DisplayName = existing?.DisplayName ?? service.DisplayName,
+                    MonitorEnabled = existing?.MonitorEnabled ?? service.MonitorEnabled,
+                    Status = status,
+                    PreviousStatus = statusChanged ? previousStatus : existing?.PreviousStatus,
+                    Pid = effectivePid,
+                    IsProcessAlive = status == ServiceStatusEnum.Running && effectivePid.HasValue,
+                    WorkingSetMb = existing?.WorkingSetMb,
+                    ProcessStartTime = status == ServiceStatusEnum.Running ? now : existing?.ProcessStartTime,
+                    LastCheckTime = now,
+                    LastStatusChangedTime = statusChanged ? now : existing?.LastStatusChangedTime,
+                    LastError = lastError,
+                    MonitorHeartbeatTime = existing?.MonitorHeartbeatTime
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "同步托管服务 {ServiceName} 监控快照失败（已忽略）。", service.ServiceName);
             }
         }
 
@@ -1142,11 +1491,46 @@ namespace Yi.Abp.Domain.Managers
             {
                 var status = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
                 var now = DateTime.Now;
+                int? livePid = null;
+                try
+                {
+                    var snap = _processInspector.Inspect(service.ServiceName);
+                    if (status.Status == ServiceStatusEnum.Running &&
+                        snap.IsFound &&
+                        snap.Pid is > 0 &&
+                        snap.IsProcessAlive)
+                    {
+                        livePid = snap.Pid;
+                    }
+                }
+                catch
+                {
+                }
+
+                var effectivePid = status.Status == ServiceStatusEnum.Running
+                    ? (livePid ?? service.LastPid)
+                    : null;
+
                 service.LastKnownStatus = status.Status;
+                service.LastPid = effectivePid;
                 service.LastCheckTime = now;
                 service.LastModificationTime = now;
                 service.LastModifierId = operatorId;
-                await _serviceRepository.UpdateAsync(service);
+
+                await ExecuteInShortUowAsync(async () =>
+                {
+                    var db = await _serviceRepository.GetDbContextAsync();
+                    await db.Updateable<ManagedServiceEntity>()
+                        .SetColumns(x => x.LastKnownStatus == status.Status)
+                        .SetColumns(x => x.LastPid == effectivePid)
+                        .SetColumns(x => x.LastCheckTime == now)
+                        .SetColumns(x => x.LastModificationTime == now)
+                        .SetColumns(x => x.LastModifierId == operatorId)
+                        .Where(x => x.Id == service.Id && !x.IsDeleted)
+                        .ExecuteCommandAsync();
+                });
+
+                SyncMonitorStoreSnapshot(service, status.Status, effectivePid, now);
             }
             catch (Exception ex)
             {
@@ -1214,36 +1598,13 @@ namespace Yi.Abp.Domain.Managers
         }
 
         private static bool IsReparsePoint(string path)
-        {
-            try
-            {
-                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+            => FileSystemCleanupHelper.IsReparsePoint(path);
 
         private static string SerializeJson<T>(T value)
             => JsonSerializer.Serialize(value, JsonOptions);
 
         private static void SafeDeleteDirectory(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-            {
-                return;
-            }
-
-            try
-            {
-                Directory.Delete(path, recursive: true);
-            }
-            catch
-            {
-                // 忽略暂存目录清理异常
-            }
-        }
+            => FileSystemCleanupHelper.SafeDeleteDirectory(path);
 
         private sealed record DeploySummary(
             int DeletedFiles,

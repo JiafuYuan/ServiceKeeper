@@ -12,6 +12,7 @@ using Volo.Abp;
 using Volo.Abp.Data;
 using Volo.Abp.Domain.Entities;
 using Volo.Abp.Guids;
+using Volo.Abp.Uow;
 using Volo.Abp.Users;
 using Xunit;
 using Yi.Abp.Application.Contracts.Dtos.Keeper;
@@ -115,16 +116,7 @@ public class ServiceUpgradeManagerTests : IDisposable
         finally
         {
             SqliteConnection.ClearAllPools();
-            if (Directory.Exists(_tempDir))
-            {
-                try
-                {
-                    Directory.Delete(_tempDir, recursive: true);
-                }
-                catch
-                {
-                }
-            }
+            FileSystemCleanupHelper.SafeDeleteDirectory(_tempDir);
         }
     }
 
@@ -173,7 +165,11 @@ public class ServiceUpgradeManagerTests : IDisposable
         INssmExecutor nssm,
         IServiceProcessInspector inspector,
         IServiceUpgradeEventHandler[]? handlers = null,
-        Func<DateTime>? backupClock = null)
+        Func<DateTime>? backupClock = null,
+        IUnitOfWorkManager? unitOfWorkManager = null,
+        IServiceMonitorStore? monitorStore = null,
+        TimeSpan? cleanupTimeoutOverride = null,
+        ISqlSugarRepository<ManagedServiceEntity, Guid>? serviceRepoOverride = null)
     {
         var processGuard = new ProcessGuard(
             nssm,
@@ -190,7 +186,7 @@ public class ServiceUpgradeManagerTests : IDisposable
             clock: backupClock);
 
         return new ServiceUpgradeManager(
-            _serviceRepo,
+            serviceRepoOverride ?? _serviceRepo,
             _upgradeLogRepo,
             nssm,
             inspector,
@@ -204,7 +200,10 @@ public class ServiceUpgradeManagerTests : IDisposable
             new SimpleGuidGenerator(),
             NullLogger<ServiceUpgradeManager>.Instance,
             healthCheckPollInterval: TimeSpan.FromMilliseconds(40),
-            fileRetryDelay: TimeSpan.FromMilliseconds(10));
+            fileRetryDelay: TimeSpan.FromMilliseconds(10),
+            unitOfWorkManager: unitOfWorkManager,
+            monitorStore: monitorStore,
+            cleanupTimeoutOverride: cleanupTimeoutOverride);
     }
 
     [Fact]
@@ -660,6 +659,390 @@ public class ServiceUpgradeManagerTests : IDisposable
         Assert.Equal(firstRoleLinks.Count, secondRoleLinks.Count);
     }
 
+    [Fact]
+    public async Task UpgradeAsync_CorruptZipFailsAtPending_PersistsFailedLogViaShortNonTransactionalUow()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var service = await SeedServiceAsync(serviceName: "CorruptZipSvc", healthCheckSeconds: 0);
+        var corruptZip = Path.Combine(_tempDir, "corrupt.zip");
+        await File.WriteAllTextAsync(corruptZip, "not-a-valid-zip-archive");
+
+        var uowManager = new RecordingUnitOfWorkManager();
+        var nssm = new MockUpgradeNssmExecutor();
+        var inspector = new MockProcessInspector(() => new ServiceProcessSnapshot { IsFound = false });
+        var manager = BuildManager(nssm, inspector, unitOfWorkManager: uowManager);
+
+        var ex = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            manager.UpgradeAsync(new UpgradeExecutionRequest
+            {
+                Service = service,
+                PackageZipPath = corruptZip,
+                TargetVersion = "v2.0.0",
+                OperatorName = "qa-tester"
+            }));
+
+        Assert.Contains("ZIP", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        // 验证全程使用短生命周期独立非事务 UoW，且全部及时提交释放
+        Assert.True(uowManager.BegunRecords.Count >= 3);
+        Assert.All(uowManager.BegunRecords, r =>
+        {
+            Assert.False(r.Options.IsTransactional);
+            Assert.True(r.RequiresNew);
+            Assert.True(r.Completed);
+            Assert.True(r.Disposed);
+        });
+        Assert.Null(uowManager.Current);
+
+        // 验证失败审计日志已可靠落盘
+        var logs = await _upgradeLogRepo.GetListAsync(x => x.ServiceId == service.Id);
+        var failedLog = Assert.Single(logs);
+        Assert.Equal(UpgradeStatusEnum.Failed, failedLog.Status);
+        Assert.False(failedLog.AutoRolledBack);
+        Assert.NotNull(failedLog.FinishedAt);
+        Assert.Contains("ZIP", failedLog.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task UpgradeAsync_ConcurrentDisplayNameEditDuringStart_SucceedsWithoutAutoRollbackAndPreservesEdit()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "app-binary-v1");
+        var service = await SeedServiceAsync(serviceName: "ConcurrencySvc", currentVersion: "v1.0.0", healthCheckSeconds: 0);
+        var v2Zip = CreatePackageZip("conc-v2.zip", new Dictionary<string, string>
+        {
+            ["App.exe"] = "app-binary-v2"
+        });
+
+        var startCalls = 0;
+        var fakeNssm = new MockUpgradeNssmExecutor
+        {
+            OnStart = () =>
+            {
+                startCalls++;
+                // 模拟并发修改数据库中的 DisplayName（刷新 ConcurrencyStamp）
+                var concurrent = _serviceRepo.GetFirstAsync(x => x.Id == service.Id).GetAwaiter().GetResult();
+                concurrent.DisplayName = "Concurrently Updated Display";
+                concurrent.Description = "Updated By Another Operator";
+                _serviceRepo.UpdateAsync(concurrent).GetAwaiter().GetResult();
+            }
+        };
+
+        var fakeInspector = new MockProcessInspector(() => new ServiceProcessSnapshot
+        {
+            IsFound = true,
+            ScmStatus = fakeNssm.CurrentStatus,
+            Pid = fakeNssm.CurrentStatus == ServiceStatusEnum.Running ? 7777 : null,
+            IsProcessAlive = fakeNssm.CurrentStatus == ServiceStatusEnum.Running
+        });
+
+        var manager = BuildManager(fakeNssm, fakeInspector);
+        var log = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = v2Zip,
+            TargetVersion = "v2.0.0",
+            OperatorName = "admin"
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Succeeded, log.Status);
+        Assert.False(log.AutoRolledBack);
+        Assert.Equal(1, startCalls);
+        Assert.Equal("app-binary-v2", await File.ReadAllTextAsync(Path.Combine(_workDir, "App.exe")));
+
+        var dbService = await _serviceRepo.GetFirstAsync(x => x.Id == service.Id);
+        Assert.Equal("Concurrently Updated Display", dbService.DisplayName);
+        Assert.Equal("Updated By Another Operator", dbService.Description);
+        Assert.Equal("v2.0.0", dbService.CurrentVersion);
+        Assert.Equal(ServiceStatusEnum.Running, dbService.LastKnownStatus);
+        Assert.Equal(7777, dbService.LastPid);
+    }
+
+    [Fact]
+    public async Task UpgradeAsync_PostHealthCheckMetadataFailure_NeverTriggersAutoRollback()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "app-binary-v1");
+        var service = await SeedServiceAsync(serviceName: "IsolatedFinalizeSvc", currentVersion: "v1.0.0", healthCheckSeconds: 0);
+        var v2Zip = CreatePackageZip("iso-v2.zip", new Dictionary<string, string>
+        {
+            ["App.exe"] = "app-binary-v2"
+        });
+
+        var startCalls = 0;
+        var fakeNssm = new MockUpgradeNssmExecutor
+        {
+            OnStart = () => startCalls++
+        };
+        var fakeInspector = new MockProcessInspector(() => new ServiceProcessSnapshot { IsFound = false });
+
+        // 注入在 GetDbContextAsync 时抛异常的故障服务仓储（仅影响最终元数据回写）
+        var throwingServiceRepo = new ThrowingOnDbContextServiceRepository(_serviceRepo);
+        var manager = BuildManager(fakeNssm, fakeInspector, serviceRepoOverride: throwingServiceRepo);
+
+        var log = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = v2Zip,
+            TargetVersion = "v2.0.0"
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Succeeded, log.Status);
+        Assert.False(log.AutoRolledBack);
+        Assert.Equal(1, startCalls);
+        Assert.Equal("app-binary-v2", await File.ReadAllTextAsync(Path.Combine(_workDir, "App.exe")));
+    }
+
+    [Fact]
+    public async Task UpgradeAsync_RemovesReadOnlyDirectoryAndFiles_AndSafeDeleteRespectsReadOnlyAndJunction()
+    {
+        // QA 探针 [3C-1]：现网存在带 ReadOnly 属性的旧目录与只读文件
+        var oldRoDir = Path.Combine(_workDir, "old-ro-dir");
+        Directory.CreateDirectory(oldRoDir);
+        var oldRoFile = Path.Combine(oldRoDir, "legacy-ro.dll");
+        await File.WriteAllTextAsync(oldRoFile, "legacy-ro");
+        File.SetAttributes(oldRoFile, File.GetAttributes(oldRoFile) | FileAttributes.ReadOnly);
+        File.SetAttributes(oldRoDir, File.GetAttributes(oldRoDir) | FileAttributes.ReadOnly);
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+
+        var service = await SeedServiceAsync(serviceName: "ReadOnlyCleanupSvc", healthCheckSeconds: 0);
+        var v2Zip = CreatePackageZip("ro-v2.zip", new Dictionary<string, string>
+        {
+            ["App.exe"] = "v2"
+        });
+
+        var fakeNssm = new MockUpgradeNssmExecutor();
+        var fakeInspector = new MockProcessInspector(() => new ServiceProcessSnapshot { IsFound = false });
+        var manager = BuildManager(fakeNssm, fakeInspector);
+
+        var log = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = v2Zip,
+            TargetVersion = "v2.0.0"
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Succeeded, log.Status);
+        Assert.False(Directory.Exists(oldRoDir));
+        Assert.Equal("v2", await File.ReadAllTextAsync(Path.Combine(_workDir, "App.exe")));
+
+        // 验证 SafeDeleteDirectory 能彻底清理只读暂存目录且绝不跟随 NTFS Junction 误删外部目标
+        var stagingLikeDir = Path.Combine(_tempDir, "ro-staging-cleanup");
+        var nestedRoDir = Path.Combine(stagingLikeDir, "nested-ro");
+        Directory.CreateDirectory(nestedRoDir);
+        var nestedRoFile = Path.Combine(nestedRoDir, "locked-attr.txt");
+        await File.WriteAllTextAsync(nestedRoFile, "ro-content");
+        File.SetAttributes(nestedRoFile, File.GetAttributes(nestedRoFile) | FileAttributes.ReadOnly);
+        File.SetAttributes(nestedRoDir, File.GetAttributes(nestedRoDir) | FileAttributes.ReadOnly);
+        File.SetAttributes(stagingLikeDir, File.GetAttributes(stagingLikeDir) | FileAttributes.ReadOnly);
+
+        string? externalTargetDir = null;
+        if (OperatingSystem.IsWindows())
+        {
+            externalTargetDir = Path.Combine(_tempDir, "external-keep");
+            Directory.CreateDirectory(externalTargetDir);
+            await File.WriteAllTextAsync(Path.Combine(externalTargetDir, "keep.txt"), "do-not-delete");
+
+            var junctionPath = Path.Combine(stagingLikeDir, "ext-junction");
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionPath}\" \"{externalTargetDir}\"")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            await proc.WaitForExitAsync();
+            Assert.Equal(0, proc.ExitCode);
+        }
+
+        FileSystemCleanupHelper.SafeDeleteDirectory(stagingLikeDir);
+        Assert.False(Directory.Exists(stagingLikeDir));
+        if (externalTargetDir != null)
+        {
+            Assert.True(File.Exists(Path.Combine(externalTargetDir, "keep.txt")));
+        }
+    }
+
+    [Fact]
+    public async Task UpgradeAsync_ClientDisconnectDuringHealthCheck_StillCompletesAutoRollbackAndPersistsLog()
+    {
+        // QA 探针 [3C-4]：HealthChecking 阶段外部 CancellationToken 取消，自动回滚必须隔离令牌完整闭环
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "app-binary-v1");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "appsettings.json"), "{\"env\":\"live\"}");
+
+        var service = await SeedServiceAsync(serviceName: "CancelRollbackSvc", currentVersion: "v1.0.0", healthCheckSeconds: 1, autoRollback: true);
+        var v2Zip = CreatePackageZip("cancel-v2.zip", new Dictionary<string, string>
+        {
+            ["App.exe"] = "app-binary-v2"
+        });
+
+        using var externalCts = new CancellationTokenSource();
+        var startCount = 0;
+        var fakeNssm = new MockUpgradeNssmExecutor
+        {
+            OnStart = () => startCount++,
+            CustomGetStatus = current =>
+            {
+                // 第 1 次启动进入健康检查时模拟客户端断连取消外部 token
+                if (startCount == 1 && current == ServiceStatusEnum.Running && !externalCts.IsCancellationRequested)
+                {
+                    externalCts.Cancel();
+                }
+
+                return current;
+            }
+        };
+
+        var fakeInspector = new MockProcessInspector(() => new ServiceProcessSnapshot
+        {
+            IsFound = true,
+            ScmStatus = fakeNssm.CurrentStatus,
+            Pid = fakeNssm.CurrentStatus == ServiceStatusEnum.Running ? (startCount == 1 ? 3001 : 4002) : null,
+            IsProcessAlive = fakeNssm.CurrentStatus == ServiceStatusEnum.Running
+        });
+        var recorder = new RecordingUpgradeEventHandler();
+        var monitorStore = new ServiceMonitorStore();
+
+        var manager = BuildManager(
+            fakeNssm,
+            fakeInspector,
+            new IServiceUpgradeEventHandler[] { recorder },
+            monitorStore: monitorStore,
+            cleanupTimeoutOverride: TimeSpan.FromSeconds(10));
+
+        var log = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = v2Zip,
+            TargetVersion = "v2.0.0"
+        }, externalCts.Token);
+
+        Assert.True(externalCts.IsCancellationRequested);
+        Assert.Equal(UpgradeStatusEnum.RolledBack, log.Status);
+        Assert.True(log.AutoRolledBack);
+        Assert.Equal(2, startCount);
+        Assert.Equal("app-binary-v1", await File.ReadAllTextAsync(Path.Combine(_workDir, "App.exe")));
+
+        var dbLog = await _upgradeLogRepo.GetFirstAsync(x => x.Id == log.Id);
+        Assert.NotNull(dbLog);
+        Assert.Equal(UpgradeStatusEnum.RolledBack, dbLog!.Status);
+        Assert.True(dbLog.AutoRolledBack);
+
+        // Minor-4：同时验证自动回滚后 LastPid 同步回写到 DB 与监控快照
+        var dbService = await _serviceRepo.GetFirstAsync(x => x.Id == service.Id);
+        Assert.Equal(4002, dbService.LastPid);
+        var snapshot = monitorStore.GetSnapshot(service.Id);
+        Assert.NotNull(snapshot);
+        Assert.Equal(4002, snapshot!.Pid);
+        Assert.Equal(ServiceStatusEnum.Running, snapshot.Status);
+        Assert.True(snapshot.IsProcessAlive);
+        Assert.Single(recorder.RollbackEvents);
+    }
+
+    [Fact]
+    public async Task EmptyWorkDirectory_SupportsFirstUpgradeAutoRollbackAndManualRollback()
+    {
+        // 空工作目录（0 文件）首次升级
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_workDir));
+        var service = await SeedServiceAsync(serviceName: "EmptyWorkDirSvc", currentVersion: "v0.0.0", healthCheckSeconds: 1, autoRollback: true);
+        var v1Zip = CreatePackageZip("first-v1.zip", new Dictionary<string, string>
+        {
+            ["App.exe"] = "first-binary",
+            ["appsettings.json"] = "{\"init\":true}"
+        });
+
+        // 场景 A：首次升级健康检查失败触发自动回滚至 0 文件备份
+        var startCount = 0;
+        var pollsAfterStart = 0;
+        var fakeNssm = new MockUpgradeNssmExecutor
+        {
+            OnStart = () =>
+            {
+                startCount++;
+                pollsAfterStart = 0;
+            },
+            CustomGetStatus = current =>
+            {
+                if (startCount == 1 && current == ServiceStatusEnum.Running)
+                {
+                    pollsAfterStart++;
+                    if (pollsAfterStart >= 2)
+                    {
+                        return ServiceStatusEnum.Stopped;
+                    }
+                }
+
+                return current;
+            }
+        };
+        var fakeInspector = new MockProcessInspector(() => new ServiceProcessSnapshot { IsFound = false });
+        var clock = new DateTime(2026, 12, 29, 10, 0, 0);
+        var manager = BuildManager(fakeNssm, fakeInspector, backupClock: () => clock);
+
+        var failedFirst = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = v1Zip,
+            TargetVersion = "v1.0.0"
+        });
+
+        Assert.Equal(UpgradeStatusEnum.RolledBack, failedFirst.Status);
+        Assert.True(failedFirst.AutoRolledBack);
+        // 新增的非保留程序文件 App.exe 已清理，而保留配置文件 appsettings.json 保留
+        Assert.False(File.Exists(Path.Combine(_workDir, "App.exe")));
+        Assert.True(File.Exists(Path.Combine(_workDir, "appsettings.json")));
+
+        // 清理残留保留文件回到真正空目录，验证场景 B：手动回滚至 0 文件备份
+        File.Delete(Path.Combine(_workDir, "appsettings.json"));
+        clock = new DateTime(2026, 12, 29, 11, 0, 0);
+        var healthyNssm = new MockUpgradeNssmExecutor();
+        var healthyManager = BuildManager(healthyNssm, fakeInspector, backupClock: () => clock);
+        service.HealthCheckSeconds = 0;
+
+        var okUpgrade = await healthyManager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = v1Zip,
+            TargetVersion = "v1.0.0"
+        });
+        Assert.Equal(UpgradeStatusEnum.Succeeded, okUpgrade.Status);
+        Assert.True(File.Exists(Path.Combine(_workDir, "App.exe")));
+
+        var backupManager = new ServiceBackupManager(_pathGuard, _options, NullLogger<ServiceBackupManager>.Instance);
+        var backups = await backupManager.ListBackupsAsync("EmptyWorkDirSvc");
+        var emptyBackup = backups.First(b => b.BackupId == "2026-12-29_110000");
+        Assert.Equal(0, emptyBackup.FileCount);
+        Assert.True(emptyBackup.HasValidArchive);
+
+        // 手动回滚（默认不清理保留文件）
+        var manualRb = await healthyManager.RollbackAsync(service, emptyBackup.BackupId, restorePreservedFiles: false);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, manualRb.Status);
+        Assert.False(File.Exists(Path.Combine(_workDir, "App.exe")));
+        Assert.True(File.Exists(Path.Combine(_workDir, "appsettings.json")));
+
+        // 手动回滚（勾选同时还原保留文件 -> 连同 appsettings.json 一并清空）
+        var manualRbFull = await healthyManager.RollbackAsync(service, emptyBackup.BackupId, restorePreservedFiles: true);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, manualRbFull.Status);
+        Assert.False(File.Exists(Path.Combine(_workDir, "appsettings.json")));
+    }
+
+    [Fact]
+    public void DomainManagersAndAppService_StrictlyHaveSinglePublicConstructor()
+    {
+        var types = new[]
+        {
+            typeof(ServiceUpgradeManager),
+            typeof(ServiceBackupManager),
+            typeof(ZipPackageValidator),
+            typeof(ServiceUpgradeAppService)
+        };
+
+        foreach (var type in types)
+        {
+            var publicCtors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+            Assert.Single(publicCtors);
+        }
+    }
+
     private static byte[] BuildZipBytes(Dictionary<string, string> files)
     {
         using var ms = new MemoryStream();
@@ -826,5 +1209,119 @@ public class ServiceUpgradeManagerTests : IDisposable
         public Claim[] FindClaims(string claimType) => Array.Empty<Claim>();
         public Claim[] GetAllClaims() => Array.Empty<Claim>();
         public bool IsInRole(string roleName) => string.Equals(roleName, "admin", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal sealed class RecordingUnitOfWorkManager : IUnitOfWorkManager
+    {
+        public sealed class BegunRecord
+        {
+            public AbpUnitOfWorkOptions Options { get; init; } = new();
+            public bool RequiresNew { get; init; }
+            public bool Completed { get; set; }
+            public bool Disposed { get; set; }
+        }
+
+        private readonly Stack<FakeUnitOfWork> _stack = new();
+
+        public List<BegunRecord> BegunRecords { get; } = new();
+
+        public IUnitOfWork? Current => _stack.Count > 0 ? _stack.Peek() : null;
+
+        public IUnitOfWork Begin(AbpUnitOfWorkOptions options, bool requiresNew = false)
+        {
+            var record = new BegunRecord { Options = options, RequiresNew = requiresNew };
+            BegunRecords.Add(record);
+            var uow = new FakeUnitOfWork(options, record, () =>
+            {
+                if (_stack.Count > 0)
+                {
+                    _stack.Pop();
+                }
+            });
+            _stack.Push(uow);
+            return uow;
+        }
+
+        public IUnitOfWork Reserve(string reservationName, bool requiresNew = false)
+            => Begin(new AbpUnitOfWorkOptions(), requiresNew);
+
+        public void BeginReserved(string reservationName, AbpUnitOfWorkOptions options)
+        {
+        }
+
+        public bool TryBeginReserved(string reservationName, AbpUnitOfWorkOptions options) => true;
+
+        private sealed class FakeUnitOfWork : IUnitOfWork
+        {
+            private readonly BegunRecord _record;
+            private readonly Action _onDispose;
+
+            public FakeUnitOfWork(AbpUnitOfWorkOptions options, BegunRecord record, Action onDispose)
+            {
+                Options = options;
+                _record = record;
+                _onDispose = onDispose;
+            }
+
+            public Guid Id { get; } = Guid.NewGuid();
+            public event EventHandler<UnitOfWorkFailedEventArgs>? Failed { add { } remove { } }
+            public event EventHandler<UnitOfWorkEventArgs>? Disposed { add { } remove { } }
+            public IAbpUnitOfWorkOptions Options { get; }
+            public IUnitOfWork? Outer => null;
+            public bool IsReserved => false;
+            public bool IsDisposed { get; private set; }
+            public bool IsCompleted => _record.Completed;
+            public string? ReservationName => null;
+            public IServiceProvider ServiceProvider => null!;
+            public Dictionary<string, object> Items { get; } = new();
+
+            public void SetOuter(IUnitOfWork? outer) { }
+            public void Initialize(AbpUnitOfWorkOptions options) { }
+            public void Reserve(string reservationName) { }
+            public Task SaveChangesAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+            public Task CompleteAsync(CancellationToken cancellationToken = default)
+            {
+                _record.Completed = true;
+                return Task.CompletedTask;
+            }
+            public Task RollbackAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+            public void OnCompleted(Func<Task> handler) { }
+            public IDatabaseApi? FindDatabaseApi(string key) => null;
+            public void AddDatabaseApi(string key, IDatabaseApi api) { }
+            public IDatabaseApi GetOrAddDatabaseApi(string key, Func<IDatabaseApi> factory) => factory();
+            public ITransactionApi? FindTransactionApi(string key) => null;
+            public void AddTransactionApi(string key, ITransactionApi api) { }
+            public ITransactionApi GetOrAddTransactionApi(string key, Func<ITransactionApi> factory) => factory();
+            public void AddOrReplaceLocalEvent(UnitOfWorkEventRecord eventRecord, Predicate<UnitOfWorkEventRecord>? replacementSelector = null) { }
+            public void AddOrReplaceDistributedEvent(UnitOfWorkEventRecord eventRecord, Predicate<UnitOfWorkEventRecord>? replacementSelector = null) { }
+
+            public void Dispose()
+            {
+                if (!IsDisposed)
+                {
+                    IsDisposed = true;
+                    _record.Disposed = true;
+                    _onDispose();
+                }
+            }
+        }
+    }
+
+    private sealed class ThrowingOnDbContextServiceRepository : SqlSugarRepository<ManagedServiceEntity, Guid>
+    {
+        public ThrowingOnDbContextServiceRepository(ISqlSugarRepository<ManagedServiceEntity, Guid> inner)
+            : base(new NullProvider())
+        {
+            _ = inner;
+        }
+
+        public override Task<ISqlSugarClient> GetDbContextAsync()
+            => throw new InvalidOperationException("Simulated post-health-check DB failure");
+
+        private sealed class NullProvider : ISugarDbContextProvider<ISqlSugarDbContext>
+        {
+            public Task<ISqlSugarDbContext> GetDbContextAsync()
+                => throw new InvalidOperationException("Simulated post-health-check DB failure");
+        }
     }
 }

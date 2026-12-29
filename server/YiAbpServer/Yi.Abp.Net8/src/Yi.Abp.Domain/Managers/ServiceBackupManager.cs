@@ -158,6 +158,16 @@ namespace Yi.Abp.Domain.Managers
                 throw new UserFriendlyException("安全拦截：备份目录越出 BackupsRootDir 边界。");
             }
 
+            if (Directory.Exists(backupsRoot) && IsReparsePoint(backupsRoot))
+            {
+                throw new UserFriendlyException("安全拦截：备份根目录 BackupsRootDir 为符号链接或目录联接，已拒绝创建备份。");
+            }
+
+            if (Directory.Exists(serviceBackupsRoot) && IsReparsePoint(serviceBackupsRoot))
+            {
+                throw new UserFriendlyException("安全拦截：服务备份目录为符号链接或目录联接，已拒绝创建备份。");
+            }
+
             Directory.CreateDirectory(serviceBackupsRoot);
 
             var now = _clock();
@@ -166,6 +176,7 @@ namespace Yi.Abp.Domain.Managers
             var finalArchivePath = Path.Combine(backupDir, BackupArchiveFileName);
             var tempManifestPath = Path.Combine(backupDir, ManifestFileName + TempFileExtension);
             var finalManifestPath = Path.Combine(backupDir, ManifestFileName);
+            var committedBoth = false;
 
             try
             {
@@ -175,10 +186,8 @@ namespace Yi.Abp.Domain.Managers
                     tempArchivePath,
                     cancellationToken);
 
-                File.Move(tempArchivePath, finalArchivePath, overwrite: true);
-
-                var archiveInfo = new FileInfo(finalArchivePath);
-                var archiveSha256 = await ZipPackageValidator.ComputeFileSha256Async(finalArchivePath, cancellationToken);
+                var archiveInfo = new FileInfo(tempArchivePath);
+                var archiveSha256 = await ZipPackageValidator.ComputeFileSha256Async(tempArchivePath, cancellationToken);
 
                 var manifest = new ServiceBackupManifest
                 {
@@ -195,7 +204,10 @@ namespace Yi.Abp.Domain.Managers
 
                 var manifestJson = JsonSerializer.Serialize(manifest, ManifestJsonOptions);
                 await File.WriteAllTextAsync(tempManifestPath, manifestJson, cancellationToken);
+
+                File.Move(tempArchivePath, finalArchivePath, overwrite: true);
                 File.Move(tempManifestPath, finalManifestPath, overwrite: true);
+                committedBoth = true;
 
                 var relativePath = BuildRelativeBackupPath(service.ServiceName, backupId);
                 return new ServiceBackupInfo
@@ -218,8 +230,7 @@ namespace Yi.Abp.Domain.Managers
             {
                 SafeDeleteFile(tempArchivePath);
                 SafeDeleteFile(tempManifestPath);
-                // 若 backup.zip 尚未成功落盘，清理空日期目录
-                if (!File.Exists(finalArchivePath))
+                if (!committedBoth || !File.Exists(finalArchivePath) || !File.Exists(finalManifestPath))
                 {
                     SafeDeleteDirectory(backupDir);
                 }
@@ -273,9 +284,9 @@ namespace Yi.Abp.Domain.Managers
                 var archivePath = Path.Combine(subDir.FullName, BackupArchiveFileName);
                 var manifestPath = Path.Combine(subDir.FullName, ManifestFileName);
 
-                var hasValidArchive = File.Exists(archivePath) &&
-                                      !IsReparsePoint(archivePath) &&
-                                      TryGetFileLength(archivePath) > 0;
+                var hasArchiveFile = File.Exists(archivePath) &&
+                                     !IsReparsePoint(archivePath) &&
+                                     TryGetFileLength(archivePath) > 0;
 
                 ServiceBackupManifest? manifest = null;
                 if (File.Exists(manifestPath) && !IsReparsePoint(manifestPath))
@@ -291,8 +302,12 @@ namespace Yi.Abp.Domain.Managers
                     }
                 }
 
+                var hasValidArchive = hasArchiveFile &&
+                                      manifest != null &&
+                                      !string.IsNullOrWhiteSpace(manifest.ArchiveSha256);
+
                 var createdAt = manifest?.CreatedAt ?? TryParseBackupIdTimestamp(backupId) ?? subDir.CreationTime;
-                var archiveSize = hasValidArchive
+                var archiveSize = hasArchiveFile
                     ? TryGetFileLength(archivePath)
                     : (manifest?.ArchiveSizeBytes ?? 0);
 
@@ -379,23 +394,37 @@ namespace Yi.Abp.Domain.Managers
             var actualSha256 = await ZipPackageValidator.ComputeFileSha256Async(archivePath, cancellationToken);
             var archiveSize = new FileInfo(archivePath).Length;
 
-            ServiceBackupManifest? manifest = null;
             var manifestPath = Path.Combine(backupDir, ManifestFileName);
-            if (File.Exists(manifestPath) && !IsReparsePoint(manifestPath))
+            if (!File.Exists(manifestPath))
             {
-                try
-                {
-                    var json = await File.ReadAllTextAsync(manifestPath, cancellationToken);
-                    manifest = JsonSerializer.Deserialize<ServiceBackupManifest>(json);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "回滚校验时解析 manifest.json 失败：{Path}", manifestPath);
-                }
+                throw new UserFriendlyException(
+                    $"安全拦截：历史备份 \"{backupId}\" 缺少完整性清单 manifest.json，已拒绝回滚。");
             }
 
-            if (!string.IsNullOrWhiteSpace(manifest?.ArchiveSha256) &&
-                !string.Equals(manifest.ArchiveSha256.Trim(), actualSha256, StringComparison.OrdinalIgnoreCase))
+            if (IsReparsePoint(manifestPath))
+            {
+                throw new UserFriendlyException("安全拦截：manifest.json 为符号链接，已拒绝回滚。");
+            }
+
+            ServiceBackupManifest? manifest;
+            try
+            {
+                var json = await File.ReadAllTextAsync(manifestPath, cancellationToken);
+                manifest = JsonSerializer.Deserialize<ServiceBackupManifest>(json);
+            }
+            catch (Exception ex)
+            {
+                throw new UserFriendlyException(
+                    $"安全拦截：历史备份 \"{backupId}\" 的完整性清单 manifest.json 解析失败，已拒绝回滚（{ex.Message}）。");
+            }
+
+            if (manifest == null || string.IsNullOrWhiteSpace(manifest.ArchiveSha256))
+            {
+                throw new UserFriendlyException(
+                    $"安全拦截：历史备份 \"{backupId}\" 的 manifest.json 缺少有效的 ArchiveSha256 校验值，已拒绝回滚。");
+            }
+
+            if (!string.Equals(manifest.ArchiveSha256.Trim(), actualSha256, StringComparison.OrdinalIgnoreCase))
             {
                 throw new UserFriendlyException(
                     $"安全拦截：历史备份 \"{backupId}\" 的 backup.zip SHA256 校验不匹配（文件可能已损坏或被篡改），已拒绝回滚。");
@@ -580,16 +609,7 @@ namespace Yi.Abp.Domain.Managers
         }
 
         private static bool IsReparsePoint(string path)
-        {
-            try
-            {
-                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+            => FileSystemCleanupHelper.IsReparsePoint(path);
 
         private static long TryGetFileLength(string path)
         {
@@ -604,31 +624,9 @@ namespace Yi.Abp.Domain.Managers
         }
 
         private static void SafeDeleteFile(string path)
-        {
-            try
-            {
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
-                }
-            }
-            catch
-            {
-            }
-        }
+            => FileSystemCleanupHelper.SafeDeleteFile(path);
 
         private static void SafeDeleteDirectory(string path)
-        {
-            try
-            {
-                if (Directory.Exists(path))
-                {
-                    Directory.Delete(path, recursive: true);
-                }
-            }
-            catch
-            {
-            }
-        }
+            => FileSystemCleanupHelper.SafeDeleteDirectory(path);
     }
 }

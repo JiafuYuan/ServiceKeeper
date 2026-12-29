@@ -3,17 +3,20 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using SqlSugar;
 using Volo.Abp;
 using Volo.Abp.Application.Dtos;
 using Volo.Abp.Application.Services;
+using Volo.Abp.Uow;
 using Volo.Abp.Users;
 using Yi.Abp.Application.Contracts.Dtos.Keeper;
 using Yi.Abp.Application.Contracts.IServices;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Managers;
 using Yi.Abp.Domain.Shared.Consts;
+using Yi.Abp.Domain.Shared.Enums;
 using Yi.Abp.Domain.Shared.Options;
 using Yi.Framework.Rbac.Domain.Authorization;
 using Yi.Framework.SqlSugarCore.Abstractions;
@@ -42,7 +45,10 @@ namespace Yi.Abp.Application.Services
         private readonly IPathGuard _pathGuard;
         private readonly ICurrentUser _currentUser;
         private readonly ServiceKeeperOptions _options;
+        private readonly IUnitOfWorkManager? _unitOfWorkManager;
+        private readonly Func<DateTime> _utcClock;
 
+        [ActivatorUtilitiesConstructor]
         public ServiceUpgradeAppService(
             ISqlSugarRepository<ManagedServiceEntity, Guid> serviceRepository,
             ISqlSugarRepository<ServiceUpgradeLogEntity, Guid> upgradeLogRepository,
@@ -51,7 +57,33 @@ namespace Yi.Abp.Application.Services
             IServiceUpgradeManager upgradeManager,
             IPathGuard pathGuard,
             ICurrentUser currentUser,
-            IOptions<ServiceKeeperOptions> options)
+            IOptions<ServiceKeeperOptions> options,
+            IUnitOfWorkManager unitOfWorkManager)
+            : this(
+                serviceRepository,
+                upgradeLogRepository,
+                packageValidator,
+                backupManager,
+                upgradeManager,
+                pathGuard,
+                currentUser,
+                options,
+                unitOfWorkManager,
+                utcClock: null)
+        {
+        }
+
+        internal ServiceUpgradeAppService(
+            ISqlSugarRepository<ManagedServiceEntity, Guid> serviceRepository,
+            ISqlSugarRepository<ServiceUpgradeLogEntity, Guid> upgradeLogRepository,
+            IPackageValidator packageValidator,
+            IServiceBackupManager backupManager,
+            IServiceUpgradeManager upgradeManager,
+            IPathGuard pathGuard,
+            ICurrentUser currentUser,
+            IOptions<ServiceKeeperOptions> options,
+            IUnitOfWorkManager? unitOfWorkManager = null,
+            Func<DateTime>? utcClock = null)
         {
             _serviceRepository = serviceRepository;
             _upgradeLogRepository = upgradeLogRepository;
@@ -61,6 +93,8 @@ namespace Yi.Abp.Application.Services
             _pathGuard = pathGuard;
             _currentUser = currentUser;
             _options = options.Value;
+            _unitOfWorkManager = unitOfWorkManager;
+            _utcClock = utcClock ?? (() => DateTime.UtcNow);
         }
 
         [HttpPost("{serviceId:guid}/upload-package")]
@@ -91,6 +125,8 @@ namespace Yi.Abp.Application.Services
             }
 
             var packagesRoot = Path.TrimEndingDirectorySeparator(_options.ResolvePackagesRootDir());
+            CleanupExpiredUploadsBestEffort(packagesRoot);
+
             var serviceUploadDir = Path.GetFullPath(Path.Combine(packagesRoot, "uploads", serviceId.ToString("N")));
             if (!_pathGuard.IsPathWithinRoot(serviceUploadDir, packagesRoot, allowEqual: false))
             {
@@ -159,6 +195,7 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{serviceId:guid}/execute")]
         [Permission(ServiceKeeperPermissions.UpgradeExecute)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceUpgradeLogDetailDto> ExecuteAsync(
             [FromRoute] Guid serviceId,
             [FromBody] ExecuteUpgradeInput input)
@@ -170,8 +207,11 @@ namespace Yi.Abp.Application.Services
 
             NssmExecutor.ValidateNoControlChars(input.TargetVersion, "目标版本号");
 
-            var service = await GetRequiredServiceAsync(serviceId);
-            var (resolvedPackagePath, displayFileName) = ResolveControlledPackagePath(serviceId, input);
+            var packagesRoot = Path.TrimEndingDirectorySeparator(_options.ResolvePackagesRootDir());
+            CleanupExpiredUploadsBestEffort(packagesRoot);
+
+            var service = await GetRequiredServiceInShortUowAsync(serviceId);
+            var (resolvedPackagePath, displayFileName, isUploadedPackage) = ResolveControlledPackagePath(serviceId, input);
 
             var log = await _upgradeManager.UpgradeAsync(new UpgradeExecutionRequest
             {
@@ -184,6 +224,12 @@ namespace Yi.Abp.Application.Services
                 OperatorName = ResolveOperatorName(),
                 OperatorId = _currentUser.Id
             });
+
+            if (isUploadedPackage && log.Status == UpgradeStatusEnum.Succeeded)
+            {
+                SafeDeleteFile(resolvedPackagePath);
+                TryDeleteEmptyUploadSubdir(Path.GetDirectoryName(resolvedPackagePath), packagesRoot);
+            }
 
             return MapToDetailDto(log);
         }
@@ -212,6 +258,7 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{serviceId:guid}/rollback")]
         [Permission(ServiceKeeperPermissions.UpgradeRollback)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceUpgradeLogDetailDto> RollbackAsync(
             [FromRoute] Guid serviceId,
             [FromBody] ExecuteRollbackInput input)
@@ -221,7 +268,7 @@ namespace Yi.Abp.Application.Services
                 throw new UserFriendlyException("请指定要回滚的历史备份标识 BackupId。");
             }
 
-            var service = await GetRequiredServiceAsync(serviceId);
+            var service = await GetRequiredServiceInShortUowAsync(serviceId);
             var log = await _upgradeManager.RollbackAsync(new RollbackExecutionRequest
             {
                 Service = service,
@@ -275,7 +322,7 @@ namespace Yi.Abp.Application.Services
             return MapToDetailDto(entity);
         }
 
-        private (string FullPath, string DisplayFileName) ResolveControlledPackagePath(
+        private (string FullPath, string DisplayFileName, bool IsUploadedPackage) ResolveControlledPackagePath(
             Guid serviceId,
             ExecuteUpgradeInput input)
         {
@@ -318,11 +365,24 @@ namespace Yi.Abp.Application.Services
                     ? fileName[prefix.Length..]
                     : fileName;
 
-                return (matchedPath, displayFileName);
+                return (matchedPath, displayFileName, true);
             }
 
             if (!string.IsNullOrWhiteSpace(input.PackageRelativePath))
             {
+                var segments = _pathGuard.ValidateRelativeSegments(input.PackageRelativePath);
+                if (segments.Length == 0)
+                {
+                    throw new UserFriendlyException("升级包相对路径不能为空。");
+                }
+
+                if (string.Equals(segments[0], "uploads", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(segments[0], "staging", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UserFriendlyException(
+                        "安全拦截：不允许通过 PackageRelativePath 访问受控内部目录（uploads / staging），请使用上传接口返回的 PackageToken。");
+                }
+
                 if (!Directory.Exists(packagesRoot))
                 {
                     throw new UserFriendlyException("packages 升级包沙箱目录不存在，请先上传升级包。");
@@ -340,10 +400,121 @@ namespace Yi.Abp.Application.Services
                     throw new UserFriendlyException($"升级包不存在：{resolved.RelativePath}");
                 }
 
-                return (resolved.FullPath, Path.GetFileName(resolved.FullPath));
+                return (resolved.FullPath, Path.GetFileName(resolved.FullPath), false);
             }
 
             throw new UserFriendlyException("请先上传升级包（提供 PackageToken）后再执行升级。");
+        }
+
+        private async Task<ManagedServiceEntity> GetRequiredServiceInShortUowAsync(Guid serviceId)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                return await GetRequiredServiceAsync(serviceId);
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            var entity = await GetRequiredServiceAsync(serviceId);
+            await uow.CompleteAsync(CancellationToken.None);
+            return entity;
+        }
+
+        private void CleanupExpiredUploadsBestEffort(string packagesRoot)
+        {
+            try
+            {
+                var uploadsRoot = Path.GetFullPath(Path.Combine(packagesRoot, "uploads"));
+                if (!_pathGuard.IsPathWithinRoot(uploadsRoot, packagesRoot, allowEqual: false) ||
+                    !Directory.Exists(uploadsRoot) ||
+                    IsReparsePoint(uploadsRoot))
+                {
+                    return;
+                }
+
+                var cutoffUtc = _utcClock() - _options.GetUploadPackageTtl();
+                var uploadsDirInfo = new DirectoryInfo(uploadsRoot);
+
+                foreach (var entry in uploadsDirInfo.EnumerateFileSystemInfos())
+                {
+                    FileAttributes attrs;
+                    try
+                    {
+                        attrs = entry.Attributes;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    if (entry is FileInfo rootFile)
+                    {
+                        if (rootFile.LastWriteTimeUtc < cutoffUtc)
+                        {
+                            SafeDeleteFile(rootFile.FullName);
+                        }
+
+                        continue;
+                    }
+
+                    if (entry is DirectoryInfo subDir)
+                    {
+                        foreach (var file in subDir.EnumerateFiles())
+                        {
+                            if (IsReparsePoint(file.FullName))
+                            {
+                                continue;
+                            }
+
+                            if (file.LastWriteTimeUtc < cutoffUtc)
+                            {
+                                SafeDeleteFile(file.FullName);
+                            }
+                        }
+
+                        TryDeleteEmptyUploadSubdir(subDir.FullName, packagesRoot);
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup; ignore transient IO/permission errors
+            }
+        }
+
+        private void TryDeleteEmptyUploadSubdir(string? dirPath, string packagesRoot)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath))
+            {
+                return;
+            }
+
+            try
+            {
+                var uploadsRoot = Path.GetFullPath(Path.Combine(packagesRoot, "uploads"));
+                var fullDir = Path.GetFullPath(dirPath);
+                if (!_pathGuard.IsPathWithinRoot(fullDir, uploadsRoot, allowEqual: false) ||
+                    !Directory.Exists(fullDir) ||
+                    IsReparsePoint(fullDir))
+                {
+                    return;
+                }
+
+                if (!Directory.EnumerateFileSystemEntries(fullDir).Any())
+                {
+                    FileSystemCleanupHelper.ClearReadOnlyAttribute(fullDir);
+                    Directory.Delete(fullDir, recursive: false);
+                }
+            }
+            catch
+            {
+            }
         }
 
         private async Task<ManagedServiceEntity> GetRequiredServiceAsync(Guid serviceId)
@@ -511,29 +682,9 @@ namespace Yi.Abp.Application.Services
         }
 
         private static bool IsReparsePoint(string path)
-        {
-            try
-            {
-                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+            => FileSystemCleanupHelper.IsReparsePoint(path);
 
         private static void SafeDeleteFile(string path)
-        {
-            try
-            {
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
-                }
-            }
-            catch
-            {
-            }
-        }
+            => FileSystemCleanupHelper.SafeDeleteFile(path);
     }
 }

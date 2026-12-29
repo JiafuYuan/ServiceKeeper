@@ -223,4 +223,91 @@ public class ServiceBackupManagerTests : IDisposable
             manager.VerifyAndGetBackupArchiveAsync("BackupSvc", b1.BackupId));
         Assert.Contains("SHA256", ex.Message);
     }
+
+    [Fact]
+    public async Task VerifyAndGetBackupArchiveAsync_RejectsMissingManifestOrEmptySha256()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var manager = new ServiceBackupManager(_pathGuard, _options, NullLogger<ServiceBackupManager>.Instance);
+        var backup = await manager.CreateBackupAsync(BuildService());
+
+        var manifestPath = Path.Combine(backup.FullDirectoryPath, ServiceBackupManager.ManifestFileName);
+
+        // 1. manifest.json 存在但 ArchiveSha256 为空 -> 必须拒绝回滚且列表标记 HasValidArchive=false
+        var manifest = JsonSerializer.Deserialize<ServiceBackupManifest>(await File.ReadAllTextAsync(manifestPath))!;
+        manifest.ArchiveSha256 = "";
+        await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifest));
+
+        var exEmptySha = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            manager.VerifyAndGetBackupArchiveAsync("BackupSvc", backup.BackupId));
+        Assert.Contains("ArchiveSha256", exEmptySha.Message);
+
+        var listedWithEmptySha = await manager.ListBackupsAsync("BackupSvc");
+        Assert.Single(listedWithEmptySha);
+        Assert.False(listedWithEmptySha[0].HasValidArchive);
+
+        // 2. 删除 manifest.json -> 必须拒绝回滚，不允许跳过完整性校验
+        File.Delete(manifestPath);
+        var exMissing = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            manager.VerifyAndGetBackupArchiveAsync("BackupSvc", backup.BackupId));
+        Assert.Contains("manifest.json", exMissing.Message);
+    }
+
+    [Fact]
+    public async Task CreateBackupAsync_EmptyWorkDirectory_ProducesValidZeroFileBackup()
+    {
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_workDir));
+        var manager = new ServiceBackupManager(_pathGuard, _options, NullLogger<ServiceBackupManager>.Instance);
+
+        var backup = await manager.CreateBackupAsync(BuildService(version: "v0.0.0"));
+        Assert.Equal(0, backup.FileCount);
+        Assert.True(backup.HasValidArchive);
+        Assert.Equal(64, backup.ArchiveSha256!.Length);
+        Assert.True(File.Exists(backup.ArchiveFullPath));
+
+        var verified = await manager.VerifyAndGetBackupArchiveAsync("BackupSvc", backup.BackupId);
+        Assert.NotNull(verified.Manifest);
+        Assert.Equal(0, verified.Manifest!.FileCount);
+        using var archive = ZipFile.OpenRead(verified.ArchiveFullPath);
+        Assert.Empty(archive.Entries);
+    }
+
+    [Fact]
+    public async Task CreateBackupAsync_CleansEntireBackupDirOnCancellation_AndRejectsReparseBackupRoot()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var manager = new ServiceBackupManager(_pathGuard, _options, NullLogger<ServiceBackupManager>.Instance);
+
+        // 1. 取消时不能残留半成品备份目录
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            manager.CreateBackupAsync(BuildService(name: "CancelBackupSvc"), cts.Token));
+
+        var cancelSvcBackupsDir = Path.Combine(_backupsRoot, "CancelBackupSvc");
+        Assert.True(!Directory.Exists(cancelSvcBackupsDir) || !Directory.EnumerateFileSystemEntries(cancelSvcBackupsDir).Any());
+
+        // 2. Windows 下 serviceBackupsRoot 为 NTFS Junction 时必须拦截
+        if (OperatingSystem.IsWindows())
+        {
+            var junctionSvcDir = Path.Combine(_backupsRoot, "JunctionBackupSvc");
+            var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionSvcDir}\" \"{_externalDir}\"")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (var proc = Process.Start(psi)!)
+            {
+                await proc.WaitForExitAsync();
+                Assert.Equal(0, proc.ExitCode);
+            }
+
+            _createdJunctions.Add(junctionSvcDir);
+            var ex = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+                manager.CreateBackupAsync(BuildService(name: "JunctionBackupSvc")));
+            Assert.Contains("符号链接", ex.Message);
+        }
+    }
 }
