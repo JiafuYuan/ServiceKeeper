@@ -116,6 +116,28 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
             {
                 EnsureButtonPermission(existingMenus, toInsert, upgradesMenu.Id, name, code, order);
             }
+
+            var notificationsMenu = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: keeperRoot.Id,
+                menuName: "通知设置",
+                menuType: MenuTypeEnum.Menu,
+                router: "/keeper/notifications",
+                component: "keeper/notifications/index",
+                routerName: "KeeperNotifications",
+                permissionCode: "keeper:notify:list",
+                menuIcon: "ri:notification-3-line",
+                orderNum: 4);
+
+            foreach (var (name, code, order) in new[]
+            {
+                ("通知编辑", "keeper:notify:edit", 100),
+                ("通知测试", "keeper:notify:test", 99)
+            })
+            {
+                EnsureButtonPermission(existingMenus, toInsert, notificationsMenu.Id, name, code, order);
+            }
         }
 
         private void EnsureSystemMenus(

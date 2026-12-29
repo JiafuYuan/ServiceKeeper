@@ -31,6 +31,8 @@ public class ManagedServiceAppServiceTests : IDisposable
     private readonly string _tempDir;
     private readonly SqlSugarClient _db;
     private readonly ServiceMonitorStore _monitorStore;
+    private readonly RecordingAlertDispatcher _alertDispatcher;
+    private readonly NoOpNssmExecutor _nssmExecutor;
     private readonly ManagedServiceAppService _service;
 
     public ManagedServiceAppServiceTests()
@@ -82,14 +84,17 @@ public class ManagedServiceAppServiceTests : IDisposable
 
         var options = Options.Create(new ServiceKeeperOptions());
         _monitorStore = new ServiceMonitorStore();
+        _alertDispatcher = new RecordingAlertDispatcher();
+        _nssmExecutor = new NoOpNssmExecutor();
         _service = new ManagedServiceAppService(
             repository,
-            new NoOpNssmExecutor(),
+            _nssmExecutor,
             new SimpleGuidGenerator(),
             new TestCurrentUser(),
             options,
             new PathGuard(options),
-            _monitorStore);
+            _monitorStore,
+            _alertDispatcher);
     }
 
     public void Dispose()
@@ -345,6 +350,53 @@ public class ManagedServiceAppServiceTests : IDisposable
         Assert.Null(_monitorStore.GetSnapshot(created.Id));
     }
 
+    [Fact]
+    public async Task StopAndUninstallAsync_MarkExpectedTransitionWindowOnMonitorStore()
+    {
+        var svc1 = await _service.CreateAsync(BuildValidInput("StopWinSvc"));
+        var svc2 = await _service.CreateAsync(BuildValidInput("UninstallWinSvc"));
+
+        Assert.False(_monitorStore.IsExpectedTransition(svc1.Id));
+        Assert.False(_monitorStore.IsExpectedTransition(svc2.Id));
+
+        await _service.StopAsync(svc1.Id);
+        await _service.UninstallAsync(svc2.Id);
+
+        Assert.True(_monitorStore.IsExpectedTransition(svc1.Id));
+        Assert.True(_monitorStore.IsExpectedTransition(svc2.Id));
+    }
+
+    [Fact]
+    public async Task RestartAsync_WhenFailedOrThrows_PublishesRestartFailedAlertAndMarksExpectedTransition()
+    {
+        var svc = await _service.CreateAsync(BuildValidInput("RestartFailSvc"));
+
+        // 1. NSSM 返回失败结果 -> 发布 RestartFailed 告警
+        _nssmExecutor.NextRestartResult = new NssmCommandResult
+        {
+            IsSuccess = false,
+            ExitCode = 5,
+            ErrorMessage = "Access denied while restarting"
+        };
+
+        var result = await _service.RestartAsync(svc.Id);
+        Assert.False(result.IsSuccess);
+        Assert.True(_monitorStore.IsExpectedTransition(svc.Id));
+        var firstEvent = Assert.Single(_alertDispatcher.PublishedEvents);
+        Assert.Equal(AlertEventTypeEnum.RestartFailed, firstEvent.EventType);
+        Assert.Equal(svc.Id, firstEvent.ServiceId);
+        Assert.Contains("Access denied", firstEvent.Reason);
+
+        // 2. NSSM 抛异常 -> 同样发布 RestartFailed 并向上传播原异常
+        _nssmExecutor.NextRestartResult = null;
+        _nssmExecutor.NextRestartException = new InvalidOperationException("nssm crashed");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _service.RestartAsync(svc.Id));
+        Assert.Equal(2, _alertDispatcher.PublishedEvents.Count);
+        Assert.Equal(AlertEventTypeEnum.RestartFailed, _alertDispatcher.PublishedEvents[1].EventType);
+        Assert.Contains("nssm crashed", _alertDispatcher.PublishedEvents[1].Reason);
+    }
+
     private sealed class TestSqlSugarDbContext : ISqlSugarDbContext
     {
         public TestSqlSugarDbContext(ISqlSugarClient client) => SqlSugarClient = client;
@@ -389,6 +441,10 @@ public class ManagedServiceAppServiceTests : IDisposable
 
     private sealed class NoOpNssmExecutor : INssmExecutor
     {
+        public NssmCommandResult? NextRestartResult { get; set; }
+
+        public Exception? NextRestartException { get; set; }
+
         public Task<NssmDetectResult> DetectNssmAsync(CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmDetectResult { IsAvailable = false });
 
@@ -402,12 +458,37 @@ public class ManagedServiceAppServiceTests : IDisposable
             => Task.FromResult(new NssmCommandResult { IsSuccess = true });
 
         public Task<NssmCommandResult> RestartAsync(string serviceName, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        {
+            if (NextRestartException != null)
+            {
+                throw NextRestartException;
+            }
+
+            return Task.FromResult(NextRestartResult ?? new NssmCommandResult { IsSuccess = true });
+        }
 
         public Task<NssmCommandResult> RemoveAsync(string serviceName, CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmCommandResult { IsSuccess = true });
 
         public Task<NssmStatusResult> GetStatusAsync(string serviceName, CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmStatusResult { Status = ServiceStatusEnum.NotInstalled });
+    }
+
+    private sealed class RecordingAlertDispatcher : IAlertDispatcher
+    {
+        public List<AlertEventPayload> PublishedEvents { get; } = new();
+
+        public Task PublishEventAsync(AlertEventPayload payload, CancellationToken cancellationToken = default)
+        {
+            PublishedEvents.Add(payload);
+            return Task.CompletedTask;
+        }
+
+        public Task RunConsumerLoopAsync(CancellationToken stoppingToken) => Task.CompletedTask;
+
+        public Task DispatchEventAsync(AlertEventPayload payload, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<NotificationTestExecutionResult> SendTestAsync(Guid channelId, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NotificationTestExecutionResult { ChannelId = channelId, IsSuccess = true });
     }
 }

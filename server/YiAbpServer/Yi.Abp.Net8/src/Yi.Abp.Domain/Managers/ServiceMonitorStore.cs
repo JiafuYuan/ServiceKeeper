@@ -115,13 +115,35 @@ namespace Yi.Abp.Domain.Managers
         void MarkEngineStopped();
 
         void RecordHeartbeat(DateTime timestamp, bool pollCompleted = false, string? error = null);
+
+        /// <summary>
+        /// 标记服务进入主动维护/预期状态切换抑制窗口（防止停服/重启/卸载/升级被监控误报为异常停止）
+        /// </summary>
+        void MarkExpectedTransition(Guid serviceId, TimeSpan duration);
+
+        /// <summary>
+        /// 检查服务当前是否处于预期维护窗口内
+        /// </summary>
+        bool IsExpectedTransition(Guid serviceId);
     }
 
     public class ServiceMonitorStore : IServiceMonitorStore, ISingletonDependency
     {
         private readonly ConcurrentDictionary<Guid, ServiceMonitorSnapshot> _snapshots = new();
+        private readonly ConcurrentDictionary<Guid, DateTime> _expectedTransitions = new();
         private readonly object _engineStateLock = new();
         private readonly MonitorEngineState _engineState = new();
+        private readonly Func<DateTime> _clock;
+
+        public ServiceMonitorStore()
+            : this(clock: null)
+        {
+        }
+
+        internal ServiceMonitorStore(Func<DateTime>? clock)
+        {
+            _clock = clock ?? (() => DateTime.Now);
+        }
 
         public ServiceMonitorSnapshot? GetSnapshot(Guid serviceId)
         {
@@ -148,6 +170,7 @@ namespace Yi.Abp.Domain.Managers
         public void RemoveSnapshot(Guid serviceId)
         {
             _snapshots.TryRemove(serviceId, out _);
+            _expectedTransitions.TryRemove(serviceId, out _);
         }
 
         public void PruneMissingServices(IEnumerable<Guid> activeServiceIds)
@@ -158,6 +181,15 @@ namespace Yi.Abp.Domain.Managers
                 if (!activeSet.Contains(key))
                 {
                     _snapshots.TryRemove(key, out _);
+                }
+            }
+
+            var now = _clock();
+            foreach (var kv in _expectedTransitions)
+            {
+                if (!activeSet.Contains(kv.Key) || kv.Value < now)
+                {
+                    _expectedTransitions.TryRemove(kv.Key, out _);
                 }
             }
         }
@@ -207,6 +239,36 @@ namespace Yi.Abp.Domain.Managers
                     _engineState.LastEngineError = error;
                 }
             }
+        }
+
+        public void MarkExpectedTransition(Guid serviceId, TimeSpan duration)
+        {
+            if (serviceId == Guid.Empty || duration <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            var expiresAt = _clock().Add(duration);
+            _expectedTransitions.AddOrUpdate(
+                serviceId,
+                expiresAt,
+                (_, existing) => existing > expiresAt ? existing : expiresAt);
+        }
+
+        public bool IsExpectedTransition(Guid serviceId)
+        {
+            if (serviceId == Guid.Empty || !_expectedTransitions.TryGetValue(serviceId, out var expiresAt))
+            {
+                return false;
+            }
+
+            if (expiresAt >= _clock())
+            {
+                return true;
+            }
+
+            _expectedTransitions.TryRemove(serviceId, out _);
+            return false;
         }
     }
 }

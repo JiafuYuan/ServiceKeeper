@@ -426,6 +426,9 @@ FodyWeavers.xsd
 #*.lscache
 
 # ServiceKeeper project ignores
+# Packaging output
+dist/
+
 # .NET / IDE
 bin/
 obj/

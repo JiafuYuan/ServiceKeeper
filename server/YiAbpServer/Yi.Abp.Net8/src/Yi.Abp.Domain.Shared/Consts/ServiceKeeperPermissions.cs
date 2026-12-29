@@ -30,7 +30,7 @@ namespace Yi.Abp.Domain.Shared.Consts
         public const string MonitorEdit = "keeper:monitor:edit";
         public const string MonitorExport = "keeper:monitor:export";
 
-        // M4 预留：告警通知渠道配置
+        // M4：告警通知渠道配置与发送历史
         public const string NotifyList = "keeper:notify:list";
         public const string NotifyAdd = "keeper:notify:add";
         public const string NotifyEdit = "keeper:notify:edit";
