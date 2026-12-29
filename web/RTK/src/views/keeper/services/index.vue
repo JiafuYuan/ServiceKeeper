@@ -11,6 +11,12 @@ import ServiceForm from "./form.vue";
 import ConfigDrawer, {
   type ConfigDrawerServiceTarget
 } from "./ConfigDrawer.vue";
+import UpgradeDrawer, {
+  type UpgradeDrawerServiceTarget
+} from "./UpgradeDrawer.vue";
+import BackupRollbackDrawer, {
+  type BackupRollbackServiceTarget
+} from "./BackupRollbackDrawer.vue";
 import LogViewerDrawer, {
   type LogViewerServiceTarget
 } from "@/views/keeper/components/LogViewerDrawer.vue";
@@ -49,6 +55,10 @@ const dataList = ref<ManagedServiceItem[]>([]);
 const rowActionLoading = ref<Record<string, boolean>>({});
 const configDrawerVisible = ref(false);
 const configTarget = ref<ConfigDrawerServiceTarget | null>(null);
+const upgradeDrawerVisible = ref(false);
+const upgradeTarget = ref<UpgradeDrawerServiceTarget | null>(null);
+const rollbackDrawerVisible = ref(false);
+const rollbackTarget = ref<BackupRollbackServiceTarget | null>(null);
 const logDrawerVisible = ref(false);
 const logTarget = ref<LogViewerServiceTarget | null>(null);
 
@@ -100,7 +110,7 @@ const columns: TableColumnList = [
   { label: "主程序", prop: "executablePath", minWidth: 170, showOverflowTooltip: true },
   { label: "当前版本", prop: "currentVersion", width: 110, slot: "currentVersion" },
   { label: "最后巡检时间", prop: "lastCheckTime", width: 165, slot: "lastCheckTime" },
-  { label: "操作", fixed: "right", width: 420, slot: "operation" }
+  { label: "操作", fixed: "right", width: 490, slot: "operation" }
 ];
 
 async function loadNssmInfo() {
@@ -269,6 +279,30 @@ function openConfigDrawer(row: ManagedServiceItem) {
     displayName: row.displayName
   };
   configDrawerVisible.value = true;
+}
+
+function openUpgradeDrawer(row: ManagedServiceItem) {
+  upgradeTarget.value = {
+    id: row.id,
+    serviceName: row.serviceName,
+    displayName: row.displayName,
+    currentVersion: row.currentVersion,
+    preservePatterns: row.preservePatterns,
+    autoRollbackOnFail: row.autoRollbackOnFail,
+    stopTimeoutSeconds: row.stopTimeoutSeconds,
+    healthCheckSeconds: row.healthCheckSeconds
+  };
+  upgradeDrawerVisible.value = true;
+}
+
+function openRollbackDrawer(row: ManagedServiceItem) {
+  rollbackTarget.value = {
+    id: row.id,
+    serviceName: row.serviceName,
+    displayName: row.displayName,
+    currentVersion: row.currentVersion
+  };
+  rollbackDrawerVisible.value = true;
 }
 
 function openLogDrawer(row: ManagedServiceItem) {
@@ -598,6 +632,22 @@ onMounted(() => {
               </el-button>
               <el-button
                 link
+                type="success"
+                size="small"
+                @click="openUpgradeDrawer(row)"
+              >
+                升级
+              </el-button>
+              <el-button
+                link
+                type="warning"
+                size="small"
+                @click="openRollbackDrawer(row)"
+              >
+                备份回滚
+              </el-button>
+              <el-button
+                link
                 type="primary"
                 size="small"
                 @click="openLogDrawer(row)"
@@ -632,6 +682,20 @@ onMounted(() => {
       v-model:visible="configDrawerVisible"
       :service="configTarget"
       @restarted="onSearch"
+    />
+
+    <!-- 安全升级抽屉 -->
+    <UpgradeDrawer
+      v-model:visible="upgradeDrawerVisible"
+      :service="upgradeTarget"
+      @completed="onSearch"
+    />
+
+    <!-- 历史备份回滚抽屉 -->
+    <BackupRollbackDrawer
+      v-model:visible="rollbackDrawerVisible"
+      :service="rollbackTarget"
+      @completed="onSearch"
     />
 
     <!-- 实时日志查看抽屉 -->

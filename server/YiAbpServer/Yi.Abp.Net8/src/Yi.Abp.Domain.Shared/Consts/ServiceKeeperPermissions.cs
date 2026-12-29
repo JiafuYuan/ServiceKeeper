@@ -18,7 +18,7 @@ namespace Yi.Abp.Domain.Shared.Consts
         public const string ConfigEdit = "keeper:config:edit";
         public const string ConfigRollback = "keeper:config:rollback";
 
-        // M3 预留：安全发布升级与回滚
+        // M3：安全发布升级与回滚
         public const string UpgradeList = "keeper:upgrade:list";
         public const string UpgradeUpload = "keeper:upgrade:upload";
         public const string UpgradeExecute = "keeper:upgrade:execute";

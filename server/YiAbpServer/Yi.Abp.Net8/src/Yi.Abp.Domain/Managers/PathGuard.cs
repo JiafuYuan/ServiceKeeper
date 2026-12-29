@@ -38,6 +38,11 @@ namespace Yi.Abp.Domain.Managers
         string NormalizeRelativePath(string? relativePath);
 
         /// <summary>
+        /// 校验并拆分相对路径为安全路径段（拒绝绝对路径、盘符、冒号/ADS、..、控制字符、双引号、段尾点/空格及 Windows 保留设备名）
+        /// </summary>
+        string[] ValidateRelativeSegments(string rawRelativePath);
+
+        /// <summary>
         /// 判断目标路径是否严格位于根目录之内（带尾随分隔符防前缀绕过，Windows 大小写不敏感）
         /// </summary>
         bool IsPathWithinRoot(string candidatePath, string rootDirectory, bool allowEqual = true);
@@ -71,7 +76,7 @@ namespace Yi.Abp.Domain.Managers
 
         private readonly IReadOnlyList<string> _configuredAllowedLogRoots;
 
-        public PathGuard()
+        internal PathGuard()
             : this((IEnumerable<string>?)null)
         {
         }
@@ -82,7 +87,7 @@ namespace Yi.Abp.Domain.Managers
         {
         }
 
-        public PathGuard(IEnumerable<string>? allowedLogRoots)
+        internal PathGuard(IEnumerable<string>? allowedLogRoots)
         {
             _configuredAllowedLogRoots = NormalizeAllowedRoots(allowedLogRoots);
         }
@@ -117,6 +122,11 @@ namespace Yi.Abp.Domain.Managers
 
             var segments = ParseAndValidateRelativeSegments(relativePath);
             return string.Join('/', segments);
+        }
+
+        public string[] ValidateRelativeSegments(string rawRelativePath)
+        {
+            return ParseAndValidateRelativeSegments(rawRelativePath);
         }
 
         public bool IsPathWithinRoot(string candidatePath, string rootDirectory, bool allowEqual = true)

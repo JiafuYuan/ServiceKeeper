@@ -94,6 +94,28 @@ namespace Yi.Framework.Rbac.SqlSugarCore.DataSeeds
                 permissionCode: "keeper:monitor:view",
                 menuIcon: "ri:pulse-line",
                 orderNum: 2);
+
+            var upgradesMenu = EnsureMenuNode(
+                existingMenus,
+                toInsert,
+                parentId: keeperRoot.Id,
+                menuName: "升级与回滚",
+                menuType: MenuTypeEnum.Menu,
+                router: "/keeper/upgrades",
+                component: "keeper/upgrades/index",
+                routerName: "KeeperUpgrades",
+                permissionCode: "keeper:upgrade:list",
+                menuIcon: "ri:upload-cloud-2-line",
+                orderNum: 3);
+
+            foreach (var (name, code, order) in new[]
+            {
+                ("执行升级", "keeper:upgrade:execute", 100),
+                ("执行回滚", "keeper:upgrade:rollback", 99)
+            })
+            {
+                EnsureButtonPermission(existingMenus, toInsert, upgradesMenu.Id, name, code, order);
+            }
         }
 
         private void EnsureSystemMenus(

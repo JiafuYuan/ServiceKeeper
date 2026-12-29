@@ -49,6 +49,26 @@ namespace Yi.Abp.Domain.Shared.Options
         public string PackagesRootDir { get; set; } = "packages";
 
         /// <summary>
+        /// 单个升级包大小上限（MB，默认 500）
+        /// </summary>
+        public int MaxPackageSizeMb { get; set; } = 500;
+
+        /// <summary>
+        /// 升级包解压后累计字节上限（MB，默认 2048，防 ZipBomb）
+        /// </summary>
+        public int MaxExtractedSizeMb { get; set; } = 2048;
+
+        /// <summary>
+        /// 升级包内最大条目数上限（默认 50000，防 ZipBomb）
+        /// </summary>
+        public int MaxZipEntryCount { get; set; } = 50000;
+
+        /// <summary>
+        /// 上传暂存升级包保留时长（小时，默认 24 小时，超期自动清理）
+        /// </summary>
+        public int UploadPackageTtlHours { get; set; } = 24;
+
+        /// <summary>
         /// 允许读取的外部日志根目录白名单（默认空：严格锁定日志读取在各服务 WorkDirectory 内）
         /// 支持绝对路径或相对 AppContext.BaseDirectory 的路径。
         /// </summary>
@@ -62,6 +82,24 @@ namespace Yi.Abp.Domain.Shared.Options
 
         public string GetPackagesRootPath(string? baseDirectory = null)
             => ResolvePath(PackagesRootDir, "packages", baseDirectory);
+
+        public string ResolveBackupsRootDir(string? baseDirectory = null)
+            => GetBackupsRootPath(baseDirectory);
+
+        public string ResolvePackagesRootDir(string? baseDirectory = null)
+            => GetPackagesRootPath(baseDirectory);
+
+        public long GetMaxPackageSizeBytes()
+            => Math.Max(1L, MaxPackageSizeMb) * 1024L * 1024L;
+
+        public long GetMaxExtractedSizeBytes()
+            => Math.Max(1L, MaxExtractedSizeMb) * 1024L * 1024L;
+
+        public int GetMaxZipEntryCount()
+            => Math.Max(1, MaxZipEntryCount);
+
+        public TimeSpan GetUploadPackageTtl()
+            => TimeSpan.FromHours(Math.Max(1, UploadPackageTtlHours));
 
         public IReadOnlyList<string> GetAllowedLogRootPaths(string? baseDirectory = null)
         {
