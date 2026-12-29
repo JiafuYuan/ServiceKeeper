@@ -69,6 +69,10 @@ const breadcrumbs = computed(() => {
   }));
 });
 
+function isNewReferenceFile(name?: string | null): boolean {
+  return Boolean(name && name.toLowerCase().endsWith(".new"));
+}
+
 function formatSize(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -448,6 +452,14 @@ watch(
                   升级保留
                 </el-tag>
                 <el-tag
+                  v-if="!item.isDirectory && isNewReferenceFile(item.name)"
+                  size="small"
+                  type="primary"
+                  effect="plain"
+                >
+                  新版本参考
+                </el-tag>
+                <el-tag
                   v-if="item.isBackupFile"
                   size="small"
                   type="warning"
@@ -492,6 +504,14 @@ watch(
               </span>
               <el-tag v-if="activeFile.isPreserved" size="small" type="success">
                 升级保留
+              </el-tag>
+              <el-tag
+                v-if="isNewReferenceFile(activeFile.fileName)"
+                size="small"
+                type="primary"
+                effect="plain"
+              >
+                新版本参考
               </el-tag>
               <el-tag v-if="activeFile.isBackupFile" size="small" type="warning">
                 备份只读预览

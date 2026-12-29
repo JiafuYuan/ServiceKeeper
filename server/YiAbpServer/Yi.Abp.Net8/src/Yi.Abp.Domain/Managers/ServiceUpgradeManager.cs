@@ -1,0 +1,1255 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Volo.Abp;
+using Volo.Abp.DependencyInjection;
+using Volo.Abp.Guids;
+using Yi.Abp.Domain.Entities;
+using Yi.Abp.Domain.Shared.Enums;
+using Yi.Abp.Domain.Shared.Options;
+using Yi.Framework.SqlSugarCore.Abstractions;
+
+namespace Yi.Abp.Domain.Managers
+{
+    public class UpgradeExecutionRequest
+    {
+        public ManagedServiceEntity Service { get; set; } = null!;
+
+        public string PackageZipPath { get; set; } = string.Empty;
+
+        public string? OriginalPackageFileName { get; set; }
+
+        public string? TargetVersion { get; set; }
+
+        public bool StripTopLevelDirectory { get; set; }
+
+        public bool? AutoRollbackOnFailOverride { get; set; }
+
+        public string? OperatorName { get; set; }
+
+        public Guid? OperatorId { get; set; }
+    }
+
+    public class RollbackExecutionRequest
+    {
+        public ManagedServiceEntity Service { get; set; } = null!;
+
+        public string BackupId { get; set; } = string.Empty;
+
+        public bool RestorePreservedFiles { get; set; }
+
+        public string? OperatorName { get; set; }
+
+        public Guid? OperatorId { get; set; }
+    }
+
+    /// <summary>
+    /// 托管服务安全升级与历史备份一键回滚核心编排引擎抽象
+    /// </summary>
+    public interface IServiceUpgradeManager
+    {
+        Task<ServiceUpgradeLogEntity> UpgradeAsync(
+            UpgradeExecutionRequest request,
+            CancellationToken cancellationToken = default);
+
+        Task<ServiceUpgradeLogEntity> RollbackAsync(
+            RollbackExecutionRequest request,
+            CancellationToken cancellationToken = default);
+
+        Task<ServiceUpgradeLogEntity> RollbackAsync(
+            ManagedServiceEntity service,
+            string backupId,
+            bool restorePreservedFiles = false,
+            string? operatorName = null,
+            Guid? operatorId = null,
+            CancellationToken cancellationToken = default);
+    }
+
+    /// <summary>
+    /// 托管服务安全升级与回滚编排引擎：
+    /// - 同服务级并发互斥锁（ConcurrentDictionary&lt;Guid, SemaphoreSlim&gt;）
+    /// - 固定 6 阶段状态机：Pending -> Stopping -> BackingUp -> Deploying -> Starting -> HealthChecking
+    /// - 保留白名单差异部署（保护现网配置、另存 .new、不跟随 ReparsePoint/Junction、文件锁短暂重试）
+    /// - 启动/健康观察失败时自动回滚至本次日期备份并恢复运行
+    /// - 支持任意历史日期备份一键回滚（可选是否还原保留配置文件）
+    /// </summary>
+    public class ServiceUpgradeManager : IServiceUpgradeManager, ITransientDependency
+    {
+        public const int FileOperationMaxRetries = 3;
+        public static readonly TimeSpan DefaultHealthCheckPollInterval = TimeSpan.FromSeconds(1);
+        public static readonly TimeSpan DefaultFileRetryDelay = TimeSpan.FromMilliseconds(150);
+
+        private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> ServiceLocks = new();
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        };
+
+        private readonly ISqlSugarRepository<ManagedServiceEntity, Guid> _serviceRepository;
+        private readonly ISqlSugarRepository<ServiceUpgradeLogEntity, Guid> _upgradeLogRepository;
+        private readonly INssmExecutor _nssmExecutor;
+        private readonly IServiceProcessInspector _processInspector;
+        private readonly IProcessGuard _processGuard;
+        private readonly IPackageValidator _packageValidator;
+        private readonly IServiceBackupManager _backupManager;
+        private readonly IPreservePatternMatcher _preserveMatcher;
+        private readonly IPathGuard _pathGuard;
+        private readonly IReadOnlyList<IServiceUpgradeEventHandler> _eventHandlers;
+        private readonly ServiceKeeperOptions _options;
+        private readonly IGuidGenerator _guidGenerator;
+        private readonly ILogger<ServiceUpgradeManager> _logger;
+        private readonly TimeSpan _healthCheckPollInterval;
+        private readonly TimeSpan _fileRetryDelay;
+
+        [ActivatorUtilitiesConstructor]
+        public ServiceUpgradeManager(
+            ISqlSugarRepository<ManagedServiceEntity, Guid> serviceRepository,
+            ISqlSugarRepository<ServiceUpgradeLogEntity, Guid> upgradeLogRepository,
+            INssmExecutor nssmExecutor,
+            IServiceProcessInspector processInspector,
+            IProcessGuard processGuard,
+            IPackageValidator packageValidator,
+            IServiceBackupManager backupManager,
+            IPreservePatternMatcher preserveMatcher,
+            IPathGuard pathGuard,
+            IEnumerable<IServiceUpgradeEventHandler> eventHandlers,
+            IOptions<ServiceKeeperOptions> options,
+            IGuidGenerator guidGenerator,
+            ILogger<ServiceUpgradeManager> logger)
+            : this(
+                serviceRepository,
+                upgradeLogRepository,
+                nssmExecutor,
+                processInspector,
+                processGuard,
+                packageValidator,
+                backupManager,
+                preserveMatcher,
+                pathGuard,
+                eventHandlers,
+                options.Value,
+                guidGenerator,
+                logger,
+                null,
+                null)
+        {
+        }
+
+        internal ServiceUpgradeManager(
+            ISqlSugarRepository<ManagedServiceEntity, Guid> serviceRepository,
+            ISqlSugarRepository<ServiceUpgradeLogEntity, Guid> upgradeLogRepository,
+            INssmExecutor nssmExecutor,
+            IServiceProcessInspector processInspector,
+            IProcessGuard processGuard,
+            IPackageValidator packageValidator,
+            IServiceBackupManager backupManager,
+            IPreservePatternMatcher preserveMatcher,
+            IPathGuard pathGuard,
+            IEnumerable<IServiceUpgradeEventHandler> eventHandlers,
+            ServiceKeeperOptions options,
+            IGuidGenerator guidGenerator,
+            ILogger<ServiceUpgradeManager> logger,
+            TimeSpan? healthCheckPollInterval = null,
+            TimeSpan? fileRetryDelay = null)
+        {
+            _serviceRepository = serviceRepository;
+            _upgradeLogRepository = upgradeLogRepository;
+            _nssmExecutor = nssmExecutor;
+            _processInspector = processInspector;
+            _processGuard = processGuard;
+            _packageValidator = packageValidator;
+            _backupManager = backupManager;
+            _preserveMatcher = preserveMatcher;
+            _pathGuard = pathGuard;
+            _eventHandlers = eventHandlers?.ToList() ?? new List<IServiceUpgradeEventHandler>();
+            _options = options;
+            _guidGenerator = guidGenerator;
+            _logger = logger;
+            _healthCheckPollInterval = healthCheckPollInterval.HasValue && healthCheckPollInterval.Value > TimeSpan.Zero
+                ? healthCheckPollInterval.Value
+                : DefaultHealthCheckPollInterval;
+            _fileRetryDelay = fileRetryDelay.HasValue && fileRetryDelay.Value >= TimeSpan.Zero
+                ? fileRetryDelay.Value
+                : DefaultFileRetryDelay;
+        }
+
+        public async Task<ServiceUpgradeLogEntity> UpgradeAsync(
+            UpgradeExecutionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(request);
+            ArgumentNullException.ThrowIfNull(request.Service);
+
+            var service = request.Service;
+            NssmExecutor.ValidateServiceName(service.ServiceName);
+            var normalizedWorkDir = _pathGuard.ValidateRootDirectory(service.WorkDirectory);
+
+            var serviceLock = ServiceLocks.GetOrAdd(service.Id, _ => new SemaphoreSlim(1, 1));
+            if (!await serviceLock.WaitAsync(0, cancellationToken))
+            {
+                throw new UserFriendlyException(
+                    $"服务 \"{service.ServiceName}\" 正在执行升级或回滚任务，请等待当前操作完成后再试。");
+            }
+
+            var sw = Stopwatch.StartNew();
+            var logId = _guidGenerator.Create();
+            var stagingDir = BuildStagingDirectory(logId.ToString("N"));
+            var steps = new List<UpgradeStepRecord>();
+            var skippedFiles = new List<SkippedPreserveFileRecord>();
+
+            var log = new ServiceUpgradeLogEntity(logId)
+            {
+                ServiceId = service.Id,
+                ServiceName = service.ServiceName,
+                OperationType = UpgradeOperationTypeEnum.Upgrade,
+                PackageFileName = string.IsNullOrWhiteSpace(request.OriginalPackageFileName)
+                    ? Path.GetFileName(request.PackageZipPath)
+                    : request.OriginalPackageFileName.Trim(),
+                TargetVersion = string.IsNullOrWhiteSpace(request.TargetVersion) ? null : request.TargetVersion.Trim(),
+                Status = UpgradeStatusEnum.Pending,
+                StepsLogJson = "[]",
+                SkippedFilesJson = "[]",
+                AutoRolledBack = false,
+                StartedAt = DateTime.Now,
+                OperatorName = request.OperatorName,
+                CreatorId = request.OperatorId,
+                CreationTime = DateTime.Now
+            };
+
+            ServiceBackupInfo? backupInfo = null;
+            var hasModifiedLiveDir = false;
+            var failedAtPending = false;
+            var autoRollbackEnabled = request.AutoRollbackOnFailOverride ?? service.AutoRollbackOnFail;
+
+            try
+            {
+                await _upgradeLogRepository.InsertAsync(log);
+
+                // 阶段 1：Pending - 校验升级包并解压至 staging
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验升级包并解压", async () =>
+                {
+                    var extractResult = await _packageValidator.ValidateAndExtractAsync(
+                        request.PackageZipPath,
+                        stagingDir,
+                        request.StripTopLevelDirectory,
+                        cancellationToken);
+
+                    log.PackageSizeBytes = extractResult.SizeBytes;
+                    log.PackageSha256 = extractResult.Sha256;
+                    if (string.IsNullOrWhiteSpace(log.PackageFileName))
+                    {
+                        log.PackageFileName = extractResult.FileName;
+                    }
+
+                    var stripHint = extractResult.StripTopLevelApplied ? "（已自动剥离单层顶层目录）" : string.Empty;
+                    return $"校验通过并解压 {extractResult.FileEntryCount} 个文件至暂存目录{stripHint}，SHA256={extractResult.Sha256[..12]}...";
+                }, onFailure: () => failedAtPending = true);
+
+                // 阶段 2：Stopping - 停服并轮询确认进程退出与文件锁释放
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
+                {
+                    return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                });
+
+                // 阶段 3：BackingUp - 生成日期备份
+                await RunStepAsync(log, steps, UpgradeStatusEnum.BackingUp, "创建现网日期备份", async () =>
+                {
+                    backupInfo = await _backupManager.CreateBackupAsync(service, cancellationToken);
+                    log.BackupPath = backupInfo.RelativePath;
+                    return $"备份已生成：{backupInfo.RelativePath}（{backupInfo.FileCount} 个文件，{backupInfo.ArchiveSizeBytes} 字节）";
+                });
+
+                // 阶段 4：Deploying - 按保留白名单差异替换程序文件
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "按保留白名单部署新版本文件", async () =>
+                {
+                    hasModifiedLiveDir = true;
+                    var deploySummary = await DeployFromStagingAsync(
+                        normalizedWorkDir,
+                        stagingDir,
+                        service.PreservePatternsJson,
+                        preserveExistingFiles: true,
+                        savePreservedAsNew: true,
+                        skippedFiles,
+                        cancellationToken);
+
+                    log.SkippedFilesJson = SerializeJson(skippedFiles);
+                    return $"已清理旧文件 {deploySummary.DeletedFiles} 个、部署新文件 {deploySummary.CopiedFiles} 个、保留现网文件并另存 .new {deploySummary.PreservedSavedAsNew} 个、补建缺失保留文件 {deploySummary.CreatedMissingPreserved} 个。";
+                });
+
+                // 阶段 5：Starting - 启动服务
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
+                {
+                    var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                    if (!startResult.IsSuccess)
+                    {
+                        var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
+                            ? startResult.ErrorMessage
+                            : $"ExitCode={startResult.ExitCode}";
+                        throw new InvalidOperationException($"启动服务失败：{detail}");
+                    }
+
+                    return "NSSM 启动命令执行成功。";
+                });
+
+                // 阶段 6：HealthChecking - 健康观察窗口
+                int? livePid = null;
+                await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "健康检查观察窗口", async () =>
+                {
+                    var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
+                    livePid = healthResult.LivePid;
+                    return healthResult.Message;
+                });
+
+                // 全部阶段成功
+                sw.Stop();
+                var now = DateTime.Now;
+                if (!string.IsNullOrWhiteSpace(log.TargetVersion))
+                {
+                    service.CurrentVersion = log.TargetVersion;
+                }
+
+                service.LastKnownStatus = ServiceStatusEnum.Running;
+                service.LastStartTime = now;
+                service.LastCheckTime = now;
+                if (livePid.HasValue)
+                {
+                    service.LastPid = livePid;
+                }
+
+                service.LastModificationTime = now;
+                service.LastModifierId = request.OperatorId;
+                await _serviceRepository.UpdateAsync(service);
+
+                log.Status = UpgradeStatusEnum.Succeeded;
+                log.FinishedAt = now;
+                log.DurationMs = sw.ElapsedMilliseconds;
+                log.StepsLogJson = SerializeJson(steps);
+                log.SkippedFilesJson = SerializeJson(skippedFiles);
+                log.LastModificationTime = now;
+                log.LastModifierId = request.OperatorId;
+                await _upgradeLogRepository.UpdateAsync(log);
+
+                await NotifyEventAsync(
+                    BuildEvent(log, service),
+                    (handler, evt, ct) => handler.OnUpgradeCompletedAsync(evt, ct),
+                    cancellationToken);
+
+                return log;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "托管服务升级失败：{ServiceName}，阶段：{Status}", service.ServiceName, log.Status);
+                log.ErrorMessage = ex.Message;
+
+                if (autoRollbackEnabled && backupInfo != null && hasModifiedLiveDir)
+                {
+                    var autoRollbackOk = await TryExecuteAutoRollbackAsync(
+                        service,
+                        normalizedWorkDir,
+                        backupInfo,
+                        log,
+                        steps,
+                        cancellationToken);
+
+                    sw.Stop();
+                    var now = DateTime.Now;
+                    log.FinishedAt = now;
+                    log.DurationMs = sw.ElapsedMilliseconds;
+                    log.StepsLogJson = SerializeJson(steps);
+                    log.SkippedFilesJson = SerializeJson(skippedFiles);
+                    log.LastModificationTime = now;
+                    log.LastModifierId = request.OperatorId;
+
+                    if (autoRollbackOk)
+                    {
+                        log.Status = UpgradeStatusEnum.RolledBack;
+                        log.AutoRolledBack = true;
+                        await _upgradeLogRepository.UpdateAsync(log);
+
+                        service.LastKnownStatus = ServiceStatusEnum.Running;
+                        service.LastStartTime = now;
+                        service.LastCheckTime = now;
+                        service.LastModificationTime = now;
+                        service.LastModifierId = request.OperatorId;
+                        await _serviceRepository.UpdateAsync(service);
+
+                        await NotifyEventAsync(
+                            BuildEvent(log, service),
+                            (handler, evt, ct) => handler.OnRollbackTriggeredAsync(evt, ct),
+                            cancellationToken);
+
+                        return log;
+                    }
+                }
+
+                sw.Stop();
+                var failTime = DateTime.Now;
+                log.Status = UpgradeStatusEnum.Failed;
+                log.AutoRolledBack = false;
+                log.FinishedAt = failTime;
+                log.DurationMs = sw.ElapsedMilliseconds;
+                log.StepsLogJson = SerializeJson(steps);
+                log.SkippedFilesJson = SerializeJson(skippedFiles);
+                log.LastModificationTime = failTime;
+                log.LastModifierId = request.OperatorId;
+                await _upgradeLogRepository.UpdateAsync(log);
+
+                await RefreshServiceStatusAfterFailureAsync(service, request.OperatorId, cancellationToken);
+
+                await NotifyEventAsync(
+                    BuildEvent(log, service),
+                    (handler, evt, ct) => handler.OnUpgradeFailedAsync(evt, ct),
+                    cancellationToken);
+
+                if (failedAtPending && ex is UserFriendlyException)
+                {
+                    throw;
+                }
+
+                return log;
+            }
+            finally
+            {
+                SafeDeleteDirectory(stagingDir);
+                serviceLock.Release();
+            }
+        }
+
+        public Task<ServiceUpgradeLogEntity> RollbackAsync(
+            ManagedServiceEntity service,
+            string backupId,
+            bool restorePreservedFiles = false,
+            string? operatorName = null,
+            Guid? operatorId = null,
+            CancellationToken cancellationToken = default)
+        {
+            return RollbackAsync(new RollbackExecutionRequest
+            {
+                Service = service,
+                BackupId = backupId,
+                RestorePreservedFiles = restorePreservedFiles,
+                OperatorName = operatorName,
+                OperatorId = operatorId
+            }, cancellationToken);
+        }
+
+        public async Task<ServiceUpgradeLogEntity> RollbackAsync(
+            RollbackExecutionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(request);
+            ArgumentNullException.ThrowIfNull(request.Service);
+
+            var service = request.Service;
+            NssmExecutor.ValidateServiceName(service.ServiceName);
+            var normalizedWorkDir = _pathGuard.ValidateRootDirectory(service.WorkDirectory);
+
+            // 先行严格校验 backupId、路径边界与 backup.zip SHA256
+            var verifiedBackup = await _backupManager.VerifyAndGetBackupArchiveAsync(
+                service.ServiceName,
+                request.BackupId,
+                cancellationToken);
+
+            var serviceLock = ServiceLocks.GetOrAdd(service.Id, _ => new SemaphoreSlim(1, 1));
+            if (!await serviceLock.WaitAsync(0, cancellationToken))
+            {
+                throw new UserFriendlyException(
+                    $"服务 \"{service.ServiceName}\" 正在执行升级或回滚任务，请等待当前操作完成后再试。");
+            }
+
+            var sw = Stopwatch.StartNew();
+            var logId = _guidGenerator.Create();
+            var stagingDir = BuildStagingDirectory(logId.ToString("N"));
+            var steps = new List<UpgradeStepRecord>();
+            var skippedFiles = new List<SkippedPreserveFileRecord>();
+
+            var log = new ServiceUpgradeLogEntity(logId)
+            {
+                ServiceId = service.Id,
+                ServiceName = service.ServiceName,
+                OperationType = UpgradeOperationTypeEnum.Rollback,
+                PackageFileName = ServiceBackupManager.BackupArchiveFileName,
+                PackageSizeBytes = verifiedBackup.ArchiveSizeBytes,
+                PackageSha256 = verifiedBackup.ArchiveSha256,
+                TargetVersion = verifiedBackup.Manifest?.Version,
+                BackupPath = verifiedBackup.RelativeBackupPath,
+                Status = UpgradeStatusEnum.Pending,
+                StepsLogJson = "[]",
+                SkippedFilesJson = "[]",
+                AutoRolledBack = false,
+                StartedAt = DateTime.Now,
+                OperatorName = request.OperatorName,
+                CreatorId = request.OperatorId,
+                CreationTime = DateTime.Now
+            };
+
+            try
+            {
+                await _upgradeLogRepository.InsertAsync(log);
+
+                // 1. 校验并安全解压历史备份包
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验并解压历史备份包", async () =>
+                {
+                    var extractResult = await _packageValidator.ValidateAndExtractAsync(
+                        verifiedBackup.ArchiveFullPath,
+                        stagingDir,
+                        stripTopLevelDirectory: false,
+                        cancellationToken);
+
+                    return $"历史备份 \"{verifiedBackup.BackupId}\" SHA256 校验通过并解压 {extractResult.FileEntryCount} 个文件。";
+                });
+
+                // 2. 停服并确认文件锁释放
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
+                {
+                    return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                });
+
+                // 3. 部署还原历史备份文件
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "还原历史备份文件", async () =>
+                {
+                    var deploySummary = await DeployFromStagingAsync(
+                        normalizedWorkDir,
+                        stagingDir,
+                        service.PreservePatternsJson,
+                        preserveExistingFiles: !request.RestorePreservedFiles,
+                        savePreservedAsNew: false,
+                        skippedFiles,
+                        cancellationToken);
+
+                    log.SkippedFilesJson = SerializeJson(skippedFiles);
+                    var preserveNote = request.RestorePreservedFiles
+                        ? "（已勾选同时还原保留配置文件）"
+                        : $"（已跳过保护现网保留文件 {deploySummary.PreservedSkipped} 个）";
+                    return $"已清理文件 {deploySummary.DeletedFiles} 个、还原文件 {deploySummary.CopiedFiles} 个{preserveNote}。";
+                });
+
+                // 4. 启动服务
+                await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
+                {
+                    var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                    if (!startResult.IsSuccess)
+                    {
+                        var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
+                            ? startResult.ErrorMessage
+                            : $"ExitCode={startResult.ExitCode}";
+                        throw new InvalidOperationException($"回滚后启动服务失败：{detail}");
+                    }
+
+                    return "NSSM 启动命令执行成功。";
+                });
+
+                // 5. 健康观察
+                int? livePid = null;
+                await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "回滚后健康检查观察", async () =>
+                {
+                    var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
+                    livePid = healthResult.LivePid;
+                    return healthResult.Message;
+                });
+
+                sw.Stop();
+                var now = DateTime.Now;
+                if (!string.IsNullOrWhiteSpace(verifiedBackup.Manifest?.Version))
+                {
+                    service.CurrentVersion = verifiedBackup.Manifest!.Version;
+                }
+
+                service.LastKnownStatus = ServiceStatusEnum.Running;
+                service.LastStartTime = now;
+                service.LastCheckTime = now;
+                if (livePid.HasValue)
+                {
+                    service.LastPid = livePid;
+                }
+
+                service.LastModificationTime = now;
+                service.LastModifierId = request.OperatorId;
+                await _serviceRepository.UpdateAsync(service);
+
+                log.Status = UpgradeStatusEnum.Succeeded;
+                log.FinishedAt = now;
+                log.DurationMs = sw.ElapsedMilliseconds;
+                log.StepsLogJson = SerializeJson(steps);
+                log.SkippedFilesJson = SerializeJson(skippedFiles);
+                log.LastModificationTime = now;
+                log.LastModifierId = request.OperatorId;
+                await _upgradeLogRepository.UpdateAsync(log);
+
+                await NotifyEventAsync(
+                    BuildEvent(log, service),
+                    (handler, evt, ct) => handler.OnRollbackTriggeredAsync(evt, ct),
+                    cancellationToken);
+
+                return log;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "托管服务一键回滚失败：{ServiceName}，备份：{BackupId}", service.ServiceName, request.BackupId);
+                sw.Stop();
+                var now = DateTime.Now;
+                log.Status = UpgradeStatusEnum.Failed;
+                log.ErrorMessage = ex.Message;
+                log.FinishedAt = now;
+                log.DurationMs = sw.ElapsedMilliseconds;
+                log.StepsLogJson = SerializeJson(steps);
+                log.SkippedFilesJson = SerializeJson(skippedFiles);
+                log.LastModificationTime = now;
+                log.LastModifierId = request.OperatorId;
+                await _upgradeLogRepository.UpdateAsync(log);
+
+                await RefreshServiceStatusAfterFailureAsync(service, request.OperatorId, cancellationToken);
+
+                await NotifyEventAsync(
+                    BuildEvent(log, service),
+                    (handler, evt, ct) => handler.OnUpgradeFailedAsync(evt, ct),
+                    cancellationToken);
+
+                return log;
+            }
+            finally
+            {
+                SafeDeleteDirectory(stagingDir);
+                serviceLock.Release();
+            }
+        }
+
+        private async Task<bool> TryExecuteAutoRollbackAsync(
+            ManagedServiceEntity service,
+            string normalizedWorkDir,
+            ServiceBackupInfo backupInfo,
+            ServiceUpgradeLogEntity log,
+            List<UpgradeStepRecord> steps,
+            CancellationToken cancellationToken)
+        {
+            var rollbackStaging = BuildStagingDirectory($"{log.Id:N}_autorollback");
+            var rollbackSkipped = new List<SkippedPreserveFileRecord>();
+            try
+            {
+                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Extract", "自动回滚 - 校验并解压本次备份", async () =>
+                {
+                    var verified = await _backupManager.VerifyAndGetBackupArchiveAsync(
+                        service.ServiceName,
+                        backupInfo.BackupId,
+                        cancellationToken);
+                    var extract = await _packageValidator.ValidateAndExtractAsync(
+                        verified.ArchiveFullPath,
+                        rollbackStaging,
+                        stripTopLevelDirectory: false,
+                        cancellationToken);
+                    return $"已校验并解压本次备份 \"{backupInfo.BackupId}\"（{extract.FileEntryCount} 个文件）。";
+                });
+
+                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Stop", "自动回滚 - 停服与解文件锁确认", async () =>
+                {
+                    return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                });
+
+                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Deploy", "自动回滚 - 还原旧版本程序文件", async () =>
+                {
+                    var summary = await DeployFromStagingAsync(
+                        normalizedWorkDir,
+                        rollbackStaging,
+                        service.PreservePatternsJson,
+                        preserveExistingFiles: true,
+                        savePreservedAsNew: false,
+                        rollbackSkipped,
+                        cancellationToken);
+                    return $"已还原旧版本文件 {summary.CopiedFiles} 个，保护现网保留文件 {summary.PreservedSkipped} 个。";
+                });
+
+                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Start", "自动回滚 - 重新启动服务", async () =>
+                {
+                    var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                    if (!startResult.IsSuccess)
+                    {
+                        throw new InvalidOperationException($"自动回滚启动服务失败：{startResult.ErrorMessage}");
+                    }
+
+                    return "自动回滚后服务已启动。";
+                });
+
+                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:HealthCheck", "自动回滚 - 健康观察确认", async () =>
+                {
+                    var health = await VerifyServiceHealthyAsync(service, cancellationToken);
+                    return health.Message;
+                });
+
+                return true;
+            }
+            catch (Exception rbEx)
+            {
+                _logger.LogError(rbEx, "托管服务自动回滚失败：{ServiceName}，备份：{BackupId}", service.ServiceName, backupInfo.BackupId);
+                log.ErrorMessage = $"{log.ErrorMessage}；自动回滚失败：{rbEx.Message}";
+                return false;
+            }
+            finally
+            {
+                SafeDeleteDirectory(rollbackStaging);
+            }
+        }
+
+        private async Task<string> StopAndConfirmUnlockedAsync(
+            ManagedServiceEntity service,
+            CancellationToken cancellationToken)
+        {
+            var statusResult = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
+            var processSnapshot = _processInspector.Inspect(service.ServiceName);
+            var previousPid = processSnapshot.Pid ?? service.LastPid;
+
+            if (statusResult.Status is not (ServiceStatusEnum.Stopped or ServiceStatusEnum.NotInstalled))
+            {
+                var stopResult = await _nssmExecutor.StopAsync(service.ServiceName, cancellationToken);
+                if (!stopResult.IsSuccess)
+                {
+                    var recheck = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
+                    if (recheck.Status is not (ServiceStatusEnum.Stopped or ServiceStatusEnum.NotInstalled))
+                    {
+                        var detail = !string.IsNullOrWhiteSpace(stopResult.ErrorMessage)
+                            ? stopResult.ErrorMessage
+                            : $"ExitCode={stopResult.ExitCode}";
+                        throw new InvalidOperationException($"停止服务失败：{detail}");
+                    }
+                }
+            }
+
+            var timeout = TimeSpan.FromSeconds(Math.Max(1, service.StopTimeoutSeconds));
+            var guardResult = await _processGuard.WaitForServiceStoppedAndUnlockedAsync(
+                service,
+                previousPid,
+                timeout,
+                cancellationToken);
+
+            if (!guardResult.IsSuccess)
+            {
+                throw new InvalidOperationException(guardResult.FailureReason ?? guardResult.Message);
+            }
+
+            return guardResult.Message;
+        }
+
+        private async Task<DeploySummary> DeployFromStagingAsync(
+            string normalizedWorkDir,
+            string stagingDir,
+            string? preservePatternsJson,
+            bool preserveExistingFiles,
+            bool savePreservedAsNew,
+            List<SkippedPreserveFileRecord> skippedFiles,
+            CancellationToken cancellationToken)
+        {
+            var patterns = _preserveMatcher.ParsePatterns(preservePatternsJson);
+            var deletedFiles = 0;
+            var copiedFiles = 0;
+            var preservedSavedAsNew = 0;
+            var preservedSkipped = 0;
+            var createdMissingPreserved = 0;
+
+            // 第一步：遍历现网 WorkDirectory（严禁跟随 ReparsePoint/Junction），删除未命中保留白名单的旧文件与变空的非保留目录
+            var existingFiles = new List<(string FullPath, string RelPath)>();
+            var existingDirs = new List<(string FullPath, string RelPath, int Depth)>();
+            CollectNonReparseEntries(normalizedWorkDir, existingFiles, existingDirs, cancellationToken);
+
+            foreach (var (fullPath, relPath) in existingFiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var isPreserved = _preserveMatcher.IsMatch(relPath, patterns, isDirectory: false);
+                if (isPreserved && preserveExistingFiles)
+                {
+                    continue;
+                }
+
+                await DeleteFileWithRetryAsync(fullPath, cancellationToken);
+                deletedFiles++;
+            }
+
+            // 自底向上清理已变空的非保留目录
+            foreach (var (fullPath, relPath, _) in existingDirs.OrderByDescending(d => d.Depth))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var isPreservedDir = _preserveMatcher.IsMatch(relPath, patterns, isDirectory: true);
+                if (isPreservedDir && preserveExistingFiles)
+                {
+                    continue;
+                }
+
+                if (Directory.Exists(fullPath) && !IsReparsePoint(fullPath) && !HasAnyFileSystemEntry(fullPath))
+                {
+                    await DeleteEmptyDirectoryWithRetryAsync(fullPath, cancellationToken);
+                }
+            }
+
+            // 第二步：遍历 staging 新文件并按白名单策略部署
+            var stagedFiles = new List<(string FullPath, string RelPath)>();
+            var stagedDirs = new List<(string FullPath, string RelPath, int Depth)>();
+            CollectNonReparseEntries(stagingDir, stagedFiles, stagedDirs, cancellationToken);
+
+            foreach (var (stagedFullPath, relPath) in stagedFiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var targetResolved = _pathGuard.ResolveFilePath(normalizedWorkDir, relPath);
+                var isPreserved = _preserveMatcher.IsMatch(relPath, patterns, isDirectory: false);
+
+                if (isPreserved && preserveExistingFiles)
+                {
+                    if (File.Exists(targetResolved.FullPath))
+                    {
+                        if (savePreservedAsNew)
+                        {
+                            var newRelPath = $"{relPath}.new";
+                            var newTargetResolved = _pathGuard.ResolveFilePath(normalizedWorkDir, newRelPath);
+                            await CopyFileWithRetryAsync(stagedFullPath, newTargetResolved.FullPath, cancellationToken);
+                            preservedSavedAsNew++;
+                            skippedFiles.Add(new SkippedPreserveFileRecord
+                            {
+                                RelativePath = relPath,
+                                Action = SkippedPreserveFileRecord.ActionPreservedAndSavedAsNew,
+                                NewFileRelativePath = newRelPath
+                            });
+                        }
+                        else
+                        {
+                            preservedSkipped++;
+                            skippedFiles.Add(new SkippedPreserveFileRecord
+                            {
+                                RelativePath = relPath,
+                                Action = SkippedPreserveFileRecord.ActionPreservedSkipped,
+                                NewFileRelativePath = null
+                            });
+                        }
+                    }
+                    else
+                    {
+                        await CopyFileWithRetryAsync(stagedFullPath, targetResolved.FullPath, cancellationToken);
+                        copiedFiles++;
+                        createdMissingPreserved++;
+                        skippedFiles.Add(new SkippedPreserveFileRecord
+                        {
+                            RelativePath = relPath,
+                            Action = SkippedPreserveFileRecord.ActionCreatedMissingPreserved,
+                            NewFileRelativePath = null
+                        });
+                    }
+                }
+                else
+                {
+                    await CopyFileWithRetryAsync(stagedFullPath, targetResolved.FullPath, cancellationToken);
+                    copiedFiles++;
+                }
+            }
+
+            return new DeploySummary(
+                deletedFiles,
+                copiedFiles,
+                preservedSavedAsNew,
+                preservedSkipped,
+                createdMissingPreserved);
+        }
+
+        private async Task<(int? LivePid, string Message)> VerifyServiceHealthyAsync(
+            ManagedServiceEntity service,
+            CancellationToken cancellationToken)
+        {
+            var window = TimeSpan.FromSeconds(Math.Max(0, service.HealthCheckSeconds));
+            var sw = Stopwatch.StartNew();
+            var pollCount = 0;
+            int? latestPid = null;
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                pollCount++;
+
+                var statusResult = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
+                if (statusResult.Status != ServiceStatusEnum.Running)
+                {
+                    throw new InvalidOperationException(
+                        $"健康检查失败（第 {pollCount} 次轮询，耗时 {sw.ElapsedMilliseconds}ms）：服务状态异常变为 {statusResult.Status}（{statusResult.Message}）。");
+                }
+
+                var snapshot = _processInspector.Inspect(service.ServiceName);
+                if (snapshot.IsFound)
+                {
+                    if (snapshot.ScmStatus.HasValue && snapshot.ScmStatus.Value != ServiceStatusEnum.Running)
+                    {
+                        throw new InvalidOperationException(
+                            $"健康检查失败（第 {pollCount} 次轮询）：Windows SCM 状态为 {snapshot.ScmStatus.Value}。");
+                    }
+
+                    if (snapshot.Pid is > 0)
+                    {
+                        if (!snapshot.IsProcessAlive)
+                        {
+                            throw new InvalidOperationException(
+                                $"健康检查失败（第 {pollCount} 次轮询）：服务进程 PID={snapshot.Pid} 已退出。");
+                        }
+
+                        latestPid = snapshot.Pid;
+                    }
+                }
+
+                if (sw.Elapsed >= window)
+                {
+                    sw.Stop();
+                    return (
+                        latestPid,
+                        $"健康观察期（{window.TotalSeconds:F0}s）通过，累计轮询 {pollCount} 次均保持 Running{(latestPid.HasValue ? $"（PID={latestPid}）" : string.Empty)}。");
+                }
+
+                var remaining = window - sw.Elapsed;
+                var delay = remaining < _healthCheckPollInterval ? remaining : _healthCheckPollInterval;
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, cancellationToken);
+                }
+            }
+        }
+
+        private void CollectNonReparseEntries(
+            string rootDirectory,
+            List<(string FullPath, string RelPath)> files,
+            List<(string FullPath, string RelPath, int Depth)> directories,
+            CancellationToken cancellationToken)
+        {
+            var stack = new Stack<(string FullDir, string RelPrefix, int Depth)>();
+            stack.Push((rootDirectory, string.Empty, 0));
+
+            while (stack.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (currentDir, relPrefix, depth) = stack.Pop();
+                var dirInfo = new DirectoryInfo(currentDir);
+
+                IEnumerable<FileSystemInfo> entries;
+                try
+                {
+                    entries = dirInfo.EnumerateFileSystemInfos();
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException)
+                {
+                    _logger.LogWarning(ex, "遍历目录受限，已跳过：{Dir}", currentDir);
+                    continue;
+                }
+
+                foreach (var entry in entries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    FileAttributes attrs;
+                    try
+                    {
+                        attrs = entry.Attributes;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        _logger.LogWarning("部署阶段跳过 NTFS 符号链接/目录联接（防越界操作）：{Path}", entry.FullName);
+                        continue;
+                    }
+
+                    var entryRel = string.IsNullOrEmpty(relPrefix)
+                        ? entry.Name
+                        : $"{relPrefix}/{entry.Name}";
+
+                    if (entry is DirectoryInfo subDir)
+                    {
+                        directories.Add((subDir.FullName, entryRel, depth + 1));
+                        stack.Push((subDir.FullName, entryRel, depth + 1));
+                    }
+                    else if (entry is FileInfo file)
+                    {
+                        files.Add((file.FullName, entryRel));
+                    }
+                }
+            }
+        }
+
+        private async Task DeleteFileWithRetryAsync(string fullPath, CancellationToken cancellationToken)
+        {
+            for (var attempt = 1; attempt <= FileOperationMaxRetries; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    if (!File.Exists(fullPath))
+                    {
+                        return;
+                    }
+
+                    var attrs = File.GetAttributes(fullPath);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(fullPath, attrs & ~FileAttributes.ReadOnly);
+                    }
+
+                    File.Delete(fullPath);
+                    return;
+                }
+                catch (Exception ex) when (attempt < FileOperationMaxRetries && (ex is IOException or UnauthorizedAccessException))
+                {
+                    if (_fileRetryDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(_fileRetryDelay, cancellationToken);
+                    }
+                }
+            }
+        }
+
+        private async Task DeleteEmptyDirectoryWithRetryAsync(string fullPath, CancellationToken cancellationToken)
+        {
+            for (var attempt = 1; attempt <= FileOperationMaxRetries; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    if (!Directory.Exists(fullPath) || HasAnyFileSystemEntry(fullPath))
+                    {
+                        return;
+                    }
+
+                    Directory.Delete(fullPath, recursive: false);
+                    return;
+                }
+                catch (Exception ex) when (attempt < FileOperationMaxRetries && (ex is IOException or UnauthorizedAccessException))
+                {
+                    if (_fileRetryDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(_fileRetryDelay, cancellationToken);
+                    }
+                }
+            }
+        }
+
+        private async Task CopyFileWithRetryAsync(string sourcePath, string targetPath, CancellationToken cancellationToken)
+        {
+            var parentDir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            for (var attempt = 1; attempt <= FileOperationMaxRetries; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    if (File.Exists(targetPath))
+                    {
+                        var attrs = File.GetAttributes(targetPath);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(targetPath, attrs & ~FileAttributes.ReadOnly);
+                        }
+                    }
+
+                    File.Copy(sourcePath, targetPath, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when (attempt < FileOperationMaxRetries && (ex is IOException or UnauthorizedAccessException))
+                {
+                    if (_fileRetryDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(_fileRetryDelay, cancellationToken);
+                    }
+                }
+            }
+        }
+
+        private async Task RunStepAsync(
+            ServiceUpgradeLogEntity log,
+            List<UpgradeStepRecord> steps,
+            UpgradeStatusEnum stage,
+            string stepName,
+            Func<Task<string>> action,
+            Action? onFailure = null)
+        {
+            log.Status = stage;
+            await _upgradeLogRepository.UpdateAsync(log);
+
+            var record = new UpgradeStepRecord
+            {
+                StepName = stepName,
+                Stage = stage.ToString(),
+                StartedAt = DateTime.Now
+            };
+
+            try
+            {
+                record.Message = await action();
+                record.IsSuccess = true;
+                record.FinishedAt = DateTime.Now;
+                steps.Add(record);
+                log.StepsLogJson = SerializeJson(steps);
+                await _upgradeLogRepository.UpdateAsync(log);
+            }
+            catch (Exception ex)
+            {
+                onFailure?.Invoke();
+                record.IsSuccess = false;
+                record.Message = ex.Message;
+                record.FinishedAt = DateTime.Now;
+                steps.Add(record);
+                log.StepsLogJson = SerializeJson(steps);
+                throw;
+            }
+        }
+
+        private static async Task RunAutoRollbackSubStepAsync(
+            List<UpgradeStepRecord> steps,
+            string stage,
+            string stepName,
+            Func<Task<string>> action)
+        {
+            var record = new UpgradeStepRecord
+            {
+                StepName = stepName,
+                Stage = stage,
+                StartedAt = DateTime.Now
+            };
+
+            try
+            {
+                record.Message = await action();
+                record.IsSuccess = true;
+                record.FinishedAt = DateTime.Now;
+                steps.Add(record);
+            }
+            catch (Exception ex)
+            {
+                record.IsSuccess = false;
+                record.Message = ex.Message;
+                record.FinishedAt = DateTime.Now;
+                steps.Add(record);
+                throw;
+            }
+        }
+
+        private async Task RefreshServiceStatusAfterFailureAsync(
+            ManagedServiceEntity service,
+            Guid? operatorId,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var status = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
+                var now = DateTime.Now;
+                service.LastKnownStatus = status.Status;
+                service.LastCheckTime = now;
+                service.LastModificationTime = now;
+                service.LastModifierId = operatorId;
+                await _serviceRepository.UpdateAsync(service);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "升级/回滚失败后刷新服务状态失败：{ServiceName}", service.ServiceName);
+            }
+        }
+
+        private async Task NotifyEventAsync(
+            ServiceUpgradeEvent upgradeEvent,
+            Func<IServiceUpgradeEventHandler, ServiceUpgradeEvent, CancellationToken, Task> invoker,
+            CancellationToken cancellationToken)
+        {
+            foreach (var handler in _eventHandlers)
+            {
+                try
+                {
+                    await invoker(handler, upgradeEvent, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "升级事件处理器 {HandlerType} 执行异常（已隔离，不影响主流程）。",
+                        handler.GetType().Name);
+                }
+            }
+        }
+
+        private static ServiceUpgradeEvent BuildEvent(ServiceUpgradeLogEntity log, ManagedServiceEntity service)
+        {
+            return new ServiceUpgradeEvent
+            {
+                UpgradeLogId = log.Id,
+                ServiceId = service.Id,
+                ServiceName = service.ServiceName,
+                DisplayName = service.DisplayName,
+                OperationType = log.OperationType,
+                Status = log.Status,
+                TargetVersion = log.TargetVersion,
+                BackupPath = log.BackupPath,
+                AutoRolledBack = log.AutoRolledBack,
+                ErrorMessage = log.ErrorMessage,
+                OperatorName = log.OperatorName,
+                DurationMs = log.DurationMs,
+                Timestamp = DateTime.Now
+            };
+        }
+
+        private string BuildStagingDirectory(string token)
+        {
+            var packagesRoot = Path.TrimEndingDirectorySeparator(_options.ResolvePackagesRootDir());
+            return Path.GetFullPath(Path.Combine(packagesRoot, "staging", token));
+        }
+
+        private static bool HasAnyFileSystemEntry(string directoryPath)
+        {
+            try
+            {
+                return Directory.EnumerateFileSystemEntries(directoryPath).Any();
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool IsReparsePoint(string path)
+        {
+            try
+            {
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string SerializeJson<T>(T value)
+            => JsonSerializer.Serialize(value, JsonOptions);
+
+        private static void SafeDeleteDirectory(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            {
+                return;
+            }
+
+            try
+            {
+                Directory.Delete(path, recursive: true);
+            }
+            catch
+            {
+                // 忽略暂存目录清理异常
+            }
+        }
+
+        private sealed record DeploySummary(
+            int DeletedFiles,
+            int CopiedFiles,
+            int PreservedSavedAsNew,
+            int PreservedSkipped,
+            int CreatedMissingPreserved);
+    }
+}

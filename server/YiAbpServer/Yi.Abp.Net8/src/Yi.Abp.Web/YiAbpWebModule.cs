@@ -3,7 +3,9 @@ using Hangfire.MemoryStorage;
 using Hangfire.Redis.StackExchange;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Cors;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
@@ -90,6 +92,21 @@ namespace Yi.Abp.Web
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
             Configure<ServiceKeeperOptions>(configuration.GetSection(ServiceKeeperOptions.SectionName));
+
+            // 根据 ServiceKeeper:MaxPackageSizeMb 配置大文件上传上限（预留 16 MB 表单边界开销），避免上传较大 .zip 返回 HTTP 413
+            var configuredMaxPackageMb = configuration
+                .GetSection(ServiceKeeperOptions.SectionName)
+                .GetValue<int>(nameof(ServiceKeeperOptions.MaxPackageSizeMb), 500);
+            var maxUploadBodyBytes = (Math.Max(1L, configuredMaxPackageMb) + 16L) * 1024L * 1024L;
+            Configure<FormOptions>(options =>
+            {
+                options.MultipartBodyLengthLimit = maxUploadBodyBytes;
+                options.ValueLengthLimit = int.MaxValue;
+            });
+            Configure<KestrelServerOptions>(options =>
+            {
+                options.Limits.MaxRequestBodySize = maxUploadBodyBytes;
+            });
 
             if (host.IsDevelopment())
             {
