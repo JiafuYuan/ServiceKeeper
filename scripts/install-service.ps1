@@ -31,12 +31,158 @@ function Test-HasControlChars {
     if ([string]::IsNullOrEmpty($Value)) {
         return $false
     }
+    if ($Value.IndexOfAny([char[]]@("`r", "`n")) -ge 0) {
+        return $true
+    }
     foreach ($ch in $Value.ToCharArray()) {
         if ([char]::IsControl($ch)) {
             return $true
         }
     }
     return $false
+}
+
+function ConvertTo-NativeQuotedArgument {
+    param(
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    if ($null -eq $Value) {
+        return '""'
+    }
+
+    # 按 Windows CommandLineToArgvW / CRT 规则转义内嵌双引号与尾部反斜杠，绕开 PS 5.1 / PS 7 序列化差异
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Format-NativeArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$ArgumentList
+    )
+
+    $parts = foreach ($arg in $ArgumentList) {
+        ConvertTo-NativeQuotedArgument -Value $arg
+    }
+    return ($parts -join ' ')
+}
+
+function Format-ScCreateArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServiceName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ExePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ListenUrl,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DisplayName
+    )
+
+    if (Test-HasControlChars -Value $DisplayName) {
+        throw "DisplayName 不能包含换行或控制字符。"
+    }
+
+    if (Test-HasControlChars -Value $ExePath) {
+        throw "可执行文件路径不能包含换行或控制字符。"
+    }
+
+    $binPathValue = "`"$ExePath`" --urls $ListenUrl"
+    $quotedBinPath = ConvertTo-NativeQuotedArgument -Value $binPathValue
+    $quotedDisplayName = ConvertTo-NativeQuotedArgument -Value $DisplayName
+    return "create `"$ServiceName`" binPath= $quotedBinPath DisplayName= $quotedDisplayName start= auto"
+}
+
+function Format-ScDescriptionArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServiceName,
+
+        [AllowEmptyString()]
+        [string]$Description
+    )
+
+    if (Test-HasControlChars -Value $Description) {
+        throw "Description 不能包含换行或控制字符。"
+    }
+
+    $quotedDescription = ConvertTo-NativeQuotedArgument -Value $Description
+    return "description `"$ServiceName`" $quotedDescription"
+}
+
+function Format-ScFailureArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServiceName
+    )
+
+    return "failure `"$ServiceName`" reset= 86400 actions= restart/5000/restart/10000/restart/30000"
+}
+
+function Format-ScStartArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServiceName
+    )
+
+    return "start `"$ServiceName`""
+}
+
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Arguments
+    )
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $psi
+    try {
+        if (-not $process.Start()) {
+            throw "无法启动原生进程：$FilePath"
+        }
+
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $process.WaitForExit()
+
+        return [PSCustomObject]@{
+            ExitCode = $process.ExitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+        }
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
+function Format-NativeErrorDetail {
+    param([PSCustomObject]$Result)
+    $details = @($Result.StdOut, $Result.StdErr) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.Trim() }
+    if ($details.Count -gt 0) {
+        return "：" + ($details -join " | ")
+    }
+    return ""
 }
 
 # 1. 参数安全校验
@@ -52,11 +198,11 @@ if ($Port -lt 1 -or $Port -gt 65535) {
 }
 
 if (Test-HasControlChars -Value $DisplayName) {
-    throw "DisplayName 不能包含控制字符。"
+    throw "DisplayName 不能包含换行或控制字符。"
 }
 
 if (Test-HasControlChars -Value $Description) {
-    throw "Description 不能包含控制字符。"
+    throw "Description 不能包含换行或控制字符。"
 }
 
 # 2. 锚定脚本所在目录（绝不依赖当前工作目录）
@@ -115,36 +261,39 @@ if ($null -ne $existingService) {
     }
 }
 
-# 6. 执行安装（所有变更均受 ShouldProcess / -WhatIf 保护）
+# 6. 执行安装（所有变更均受 ShouldProcess / -WhatIf 保护，原生命令统一经 ProcessStartInfo 执行）
 if ($Mode -eq "Native") {
-    $binPathValue = "`"$exePath`" --urls $listenUrl"
-    $createAction = "sc.exe create $ServiceName binPath= $binPathValue DisplayName= `"$DisplayName`" start= auto"
-    if ($PSCmdlet.ShouldProcess($ServiceName, $createAction)) {
-        & sc.exe create $ServiceName "binPath=" $binPathValue "DisplayName=" $DisplayName "start=" "auto"
-        if ($LASTEXITCODE -ne 0) {
-            throw "sc.exe create 失败（退出码：$LASTEXITCODE）。"
+    $createArgs = Format-ScCreateArguments -ServiceName $ServiceName -ExePath $exePath -ListenUrl $listenUrl -DisplayName $DisplayName
+    if ($PSCmdlet.ShouldProcess($ServiceName, "sc.exe $createArgs")) {
+        $createResult = Invoke-NativeCommand -FilePath "sc.exe" -Arguments $createArgs
+        if ($createResult.ExitCode -ne 0) {
+            throw "sc.exe create 失败（退出码：$($createResult.ExitCode)）$(Format-NativeErrorDetail -Result $createResult)"
         }
     }
 
-    $descAction = "sc.exe description $ServiceName `"$Description`""
-    if ($PSCmdlet.ShouldProcess($ServiceName, $descAction)) {
-        & sc.exe description $ServiceName $Description
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "设置服务描述返回非零退出码：$LASTEXITCODE"
+    $descArgs = Format-ScDescriptionArguments -ServiceName $ServiceName -Description $Description
+    if ($PSCmdlet.ShouldProcess($ServiceName, "sc.exe $descArgs")) {
+        $descResult = Invoke-NativeCommand -FilePath "sc.exe" -Arguments $descArgs
+        if ($descResult.ExitCode -ne 0) {
+            Write-Warning "设置服务描述返回非零退出码：$($descResult.ExitCode)$(Format-NativeErrorDetail -Result $descResult)"
         }
     }
 
-    $failureAction = "sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/30000"
-    if ($PSCmdlet.ShouldProcess($ServiceName, $failureAction)) {
-        & sc.exe failure $ServiceName "reset=" "86400" "actions=" "restart/5000/restart/10000/restart/30000"
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "配置服务异常自动恢复策略返回非零退出码：$LASTEXITCODE"
+    $failureArgs = Format-ScFailureArguments -ServiceName $ServiceName
+    if ($PSCmdlet.ShouldProcess($ServiceName, "sc.exe $failureArgs")) {
+        $failureResult = Invoke-NativeCommand -FilePath "sc.exe" -Arguments $failureArgs
+        if ($failureResult.ExitCode -ne 0) {
+            Write-Warning "配置服务异常自动恢复策略返回非零退出码：$($failureResult.ExitCode)$(Format-NativeErrorDetail -Result $failureResult)"
         }
     }
 
     if ($StartAfterInstall.IsPresent) {
-        if ($PSCmdlet.ShouldProcess($ServiceName, "Start-Service -Name $ServiceName")) {
-            Start-Service -Name $ServiceName
+        $startArgs = Format-ScStartArguments -ServiceName $ServiceName
+        if ($PSCmdlet.ShouldProcess($ServiceName, "sc.exe $startArgs")) {
+            $startResult = Invoke-NativeCommand -FilePath "sc.exe" -Arguments $startArgs
+            if ($startResult.ExitCode -ne 0) {
+                throw "sc.exe start 失败（退出码：$($startResult.ExitCode)）$(Format-NativeErrorDetail -Result $startResult)"
+            }
         }
     }
 }
@@ -158,11 +307,11 @@ else {
     $stdoutLog = Join-Path $logsDir "service-stdout.log"
     $stderrLog = Join-Path $logsDir "service-stderr.log"
 
-    $nssmInstallAction = "`"$nssmPath`" install $ServiceName `"$exePath`" --urls $listenUrl"
-    if ($PSCmdlet.ShouldProcess($ServiceName, $nssmInstallAction)) {
-        & $nssmPath install $ServiceName $exePath "--urls" $listenUrl
-        if ($LASTEXITCODE -ne 0) {
-            throw "nssm install 失败（退出码：$LASTEXITCODE）。"
+    $nssmInstallArgs = Format-NativeArguments -ArgumentList @("install", $ServiceName, $exePath, "--urls", $listenUrl)
+    if ($PSCmdlet.ShouldProcess($ServiceName, "`"$nssmPath`" $nssmInstallArgs")) {
+        $installResult = Invoke-NativeCommand -FilePath $nssmPath -Arguments $nssmInstallArgs
+        if ($installResult.ExitCode -ne 0) {
+            throw "nssm install 失败（退出码：$($installResult.ExitCode)）$(Format-NativeErrorDetail -Result $installResult)"
         }
     }
 
@@ -181,21 +330,21 @@ else {
     foreach ($setting in $nssmSettings) {
         $propName = $setting[0]
         $propValue = $setting[1]
-        $setAction = "`"$nssmPath`" set $ServiceName $propName `"$propValue`""
-        if ($PSCmdlet.ShouldProcess($ServiceName, $setAction)) {
-            & $nssmPath set $ServiceName $propName $propValue
-            if ($LASTEXITCODE -ne 0) {
-                throw "nssm set $propName 失败（退出码：$LASTEXITCODE）。"
+        $setArgs = Format-NativeArguments -ArgumentList @("set", $ServiceName, $propName, $propValue)
+        if ($PSCmdlet.ShouldProcess($ServiceName, "`"$nssmPath`" $setArgs")) {
+            $setResult = Invoke-NativeCommand -FilePath $nssmPath -Arguments $setArgs
+            if ($setResult.ExitCode -ne 0) {
+                throw "nssm set $propName 失败（退出码：$($setResult.ExitCode)）$(Format-NativeErrorDetail -Result $setResult)"
             }
         }
     }
 
     if ($StartAfterInstall.IsPresent) {
-        $nssmStartAction = "`"$nssmPath`" start $ServiceName"
-        if ($PSCmdlet.ShouldProcess($ServiceName, $nssmStartAction)) {
-            & $nssmPath start $ServiceName
-            if ($LASTEXITCODE -ne 0) {
-                throw "nssm start 失败（退出码：$LASTEXITCODE）。"
+        $nssmStartArgs = Format-NativeArguments -ArgumentList @("start", $ServiceName)
+        if ($PSCmdlet.ShouldProcess($ServiceName, "`"$nssmPath`" $nssmStartArgs")) {
+            $startResult = Invoke-NativeCommand -FilePath $nssmPath -Arguments $nssmStartArgs
+            if ($startResult.ExitCode -ne 0) {
+                throw "nssm start 失败（退出码：$($startResult.ExitCode)）$(Format-NativeErrorDetail -Result $startResult)"
             }
         }
     }

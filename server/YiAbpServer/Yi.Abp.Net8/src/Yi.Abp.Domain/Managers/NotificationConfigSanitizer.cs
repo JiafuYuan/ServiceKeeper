@@ -36,8 +36,12 @@ namespace Yi.Abp.Domain.Managers
             "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+        private static readonly Regex UrlBasicAuthRegex = new(
+            @"://[^/\s?#]+@",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
         private static readonly Regex SensitiveQueryRegex = new(
-            @"([?&](?:sign|access_token|token|key|secret)=)[^&\s""']+",
+            @"([?&](?:sign|access_token|token|key|secret|api_key|apikey|app_secret|client_secret|password|auth)=)[^&\s""']+",
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         private static readonly JsonSerializerOptions ReadJsonOptions = new()
@@ -217,36 +221,49 @@ namespace Yi.Abp.Domain.Managers
                 case NotificationChannelTypeEnum.CustomWebhook:
                 {
                     var incoming = DeserializeRequired<CustomWebhookChannelConfig>(incomingConfigJson, "CustomWebhook");
-                    if (canPreserveExisting && incoming.Headers != null && incoming.Headers.Count > 0)
+                    if (incoming.Headers != null && incoming.Headers.Count > 0)
                     {
-                        var existing = TryDeserialize<CustomWebhookChannelConfig>(existingConfigJson);
-                        if (existing?.Headers != null && existing.Headers.Count > 0)
+                        Dictionary<string, string>? existingLookup = null;
+                        if (canPreserveExisting)
                         {
-                            var existingLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                            foreach (var kv in existing.Headers)
+                            var existing = TryDeserialize<CustomWebhookChannelConfig>(existingConfigJson);
+                            if (existing?.Headers != null && existing.Headers.Count > 0)
                             {
-                                existingLookup[kv.Key] = kv.Value;
+                                existingLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                foreach (var kv in existing.Headers)
+                                {
+                                    existingLookup[kv.Key] = kv.Value;
+                                }
                             }
+                        }
 
-                            var mergedHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
-                            foreach (var kv in incoming.Headers)
+                        var mergedHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+                        foreach (var kv in incoming.Headers)
+                        {
+                            var key = kv.Key;
+                            var val = kv.Value;
+                            if (IsSensitiveHeaderName(key))
                             {
-                                var key = kv.Key;
-                                var val = kv.Value;
-                                if (IsSensitiveHeaderName(key) &&
+                                if (canPreserveExisting &&
                                     IsSecretPlaceholderOrEmpty(val) &&
+                                    existingLookup != null &&
                                     existingLookup.TryGetValue(key, out var existingVal))
                                 {
                                     mergedHeaders[key] = existingVal;
+                                    continue;
                                 }
-                                else
+
+                                if (string.Equals(val?.Trim(), SecretMask, StringComparison.Ordinal))
                                 {
-                                    mergedHeaders[key] = val ?? string.Empty;
+                                    // 新建、切换渠道类型或新增未知敏感 Header 时，绝不将字面量 "******" 落库
+                                    continue;
                                 }
                             }
 
-                            incoming.Headers = mergedHeaders;
+                            mergedHeaders[key] = val ?? string.Empty;
                         }
+
+                        incoming.Headers = mergedHeaders;
                     }
 
                     var normalized = ValidateAndNormalizeCustomWebhookConfig(incoming);
@@ -432,6 +449,7 @@ namespace Yi.Abp.Domain.Managers
                 }
             }
 
+            sanitized = UrlBasicAuthRegex.Replace(sanitized, $"://{SecretMask}@");
             sanitized = SensitiveQueryRegex.Replace(sanitized, $"$1{SecretMask}");
             return sanitized.Length > 1000 ? sanitized[..1000] + "..." : sanitized;
         }

@@ -355,6 +355,104 @@ public class NotificationSanitizerTests : IDisposable
         Assert.Equal(ch2, byKeyword.Items[0].ChannelId);
     }
 
+    [Fact]
+    public void RedactErrorMessage_MasksUrlBasicAuthAndExtendedSensitiveQueryParams()
+    {
+        const string raw =
+            "POST https://alice:P@ssw0rd!@hooks.example.com/v1/notify?sign=s1&access_token=at1&token=t1&key=k1&secret=sec1&api_key=ak1&apikey=ak2&app_secret=as1&client_secret=cs1&password=pw1&auth=au1&API_KEY=AK3&Client_Secret=CS2&keep=safe_val failed";
+
+        var redacted = NotificationConfigSanitizer.RedactErrorMessage(raw);
+
+        Assert.Contains("https://******@hooks.example.com/v1/notify", redacted);
+        Assert.DoesNotContain("alice", redacted);
+        Assert.DoesNotContain("P@ssw0rd!", redacted);
+        Assert.Contains("sign=******", redacted);
+        Assert.Contains("access_token=******", redacted);
+        Assert.Contains("token=******", redacted);
+        Assert.Contains("key=******", redacted);
+        Assert.Contains("secret=******", redacted);
+        Assert.Contains("api_key=******", redacted);
+        Assert.Contains("apikey=******", redacted);
+        Assert.Contains("app_secret=******", redacted);
+        Assert.Contains("client_secret=******", redacted);
+        Assert.Contains("password=******", redacted);
+        Assert.Contains("auth=******", redacted);
+        Assert.Contains("API_KEY=******", redacted);
+        Assert.Contains("Client_Secret=******", redacted);
+        Assert.Contains("keep=safe_val", redacted);
+    }
+
+    [Fact]
+    public async Task CustomWebhook_CreateOrSwitchChannelType_ClearsLiteralMaskSensitiveHeaders()
+    {
+        // 1. 新建 CustomWebhook 时传入字面量 "******" 敏感 Header -> 不落库，非敏感 Header 保留
+        var created = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
+        {
+            Name = "新建屏蔽掩码Webhook",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://hooks.example.com/new",
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["Authorization"] = NotificationConfigSanitizer.SecretMask,
+                    ["X-Api-Key"] = "  ******  ",
+                    ["X-Env"] = "prod",
+                    ["X-Literal-Tag"] = NotificationConfigSanitizer.SecretMask
+                }
+            })
+        });
+
+        var createdRow = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
+        var createdCfg = JsonSerializer.Deserialize<CustomWebhookChannelConfig>(
+            createdRow.ConfigJson,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.NotNull(createdCfg.Headers);
+        Assert.False(createdCfg.Headers!.ContainsKey("Authorization"));
+        Assert.False(createdCfg.Headers!.ContainsKey("X-Api-Key"));
+        Assert.Equal("prod", createdCfg.Headers["X-Env"]);
+        Assert.Equal(NotificationConfigSanitizer.SecretMask, createdCfg.Headers["X-Literal-Tag"]);
+
+        // 2. 由 Feishu 切换渠道类型至 CustomWebhook 时传入字面量 "******" 敏感 Header -> 同样清理不落库
+        var feishu = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
+        {
+            Name = "切换类型测试渠道",
+            ChannelType = NotificationChannelTypeEnum.Feishu,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/switch",
+                secret = "feishu-sec"
+            })
+        });
+
+        await _appService.UpdateChannelAsync(feishu.Id, new NotificationChannelCreateUpdateInput
+        {
+            Name = "已切换为自定义Webhook",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://hooks.example.com/switched",
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["Authorization"] = NotificationConfigSanitizer.SecretMask,
+                    ["X-Auth-Token"] = NotificationConfigSanitizer.SecretMask,
+                    ["X-Env"] = "staging"
+                }
+            })
+        });
+
+        var switchedRow = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == feishu.Id);
+        var switchedCfg = JsonSerializer.Deserialize<CustomWebhookChannelConfig>(
+            switchedRow.ConfigJson,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.NotNull(switchedCfg.Headers);
+        Assert.False(switchedCfg.Headers!.ContainsKey("Authorization"));
+        Assert.False(switchedCfg.Headers!.ContainsKey("X-Auth-Token"));
+        Assert.Equal("staging", switchedCfg.Headers["X-Env"]);
+    }
+
     private sealed class SimpleDbContext : ISqlSugarDbContext
     {
         public SimpleDbContext(ISqlSugarClient client) => SqlSugarClient = client;

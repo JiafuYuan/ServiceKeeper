@@ -9,6 +9,7 @@ namespace Yi.Abp.Domain.Managers
     {
         public const string ClientName = "ServiceKeeperNotification";
         public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(15);
+        public const long MaxResponseContentBufferSize = 262144;
     }
 
     /// <summary>

@@ -47,6 +47,9 @@ namespace Yi.Abp.Domain.Managers
     {
         public const int QueueCapacity = 1000;
         public const int RecentErrorLogLines = 20;
+        public const int MaxCooldownMinutes = 1440;
+        public const int CooldownCleanupThreshold = 128;
+        internal static readonly TimeSpan CooldownCleanupInterval = TimeSpan.FromMinutes(30);
         public const string EmptyErrorLogFallback = "（无可用错误日志）";
 
         private readonly record struct AlertCooldownKey(Guid ChannelId, Guid ServiceId, AlertEventTypeEnum EventType);
@@ -56,6 +59,7 @@ namespace Yi.Abp.Domain.Managers
         private readonly Func<DateTime> _clock;
         private readonly Channel<AlertEventPayload> _eventChannel;
         private readonly ConcurrentDictionary<AlertCooldownKey, DateTime> _lastSentAt = new();
+        private long _lastCooldownCleanupTicks;
 
         public AlertDispatcher(
             IServiceScopeFactory scopeFactory,
@@ -342,6 +346,54 @@ namespace Yi.Abp.Domain.Managers
             };
         }
 
+        internal int CooldownEntryCount => _lastSentAt.Count;
+
+        internal bool ContainsCooldownEntry(Guid channelId, Guid serviceId, AlertEventTypeEnum eventType)
+            => _lastSentAt.ContainsKey(new AlertCooldownKey(channelId, serviceId, eventType));
+
+        internal int PruneExpiredCooldownsIfNeeded(DateTime now)
+        {
+            if (_lastSentAt.IsEmpty)
+            {
+                return 0;
+            }
+
+            var count = _lastSentAt.Count;
+            var lastTicks = Interlocked.Read(ref _lastCooldownCleanupTicks);
+            var intervalElapsed = lastTicks == 0 ||
+                                  (now.Ticks - lastTicks) >= CooldownCleanupInterval.Ticks ||
+                                  now.Ticks < lastTicks;
+
+            if (count < CooldownCleanupThreshold && !intervalElapsed)
+            {
+                return 0;
+            }
+
+            if (count < CooldownCleanupThreshold)
+            {
+                if (Interlocked.CompareExchange(ref _lastCooldownCleanupTicks, now.Ticks, lastTicks) != lastTicks)
+                {
+                    return 0;
+                }
+            }
+            else
+            {
+                Interlocked.Exchange(ref _lastCooldownCleanupTicks, now.Ticks);
+            }
+
+            var cutoff = now - TimeSpan.FromMinutes(MaxCooldownMinutes);
+            var removed = 0;
+            foreach (var kv in _lastSentAt)
+            {
+                if (kv.Value < cutoff && _lastSentAt.TryRemove(kv))
+                {
+                    removed++;
+                }
+            }
+
+            return removed;
+        }
+
         internal void ClearFailureCooldownsForService(Guid serviceId)
         {
             foreach (var key in _lastSentAt.Keys)
@@ -360,6 +412,7 @@ namespace Yi.Abp.Domain.Managers
             CancellationToken cancellationToken)
         {
             var now = _clock();
+            PruneExpiredCooldownsIfNeeded(now);
             var cooldownKey = new AlertCooldownKey(channel.Id, message.ServiceId ?? Guid.Empty, message.EventType);
 
             if (IsCooldownEligibleEvent(message.EventType) && channel.CooldownMinutes > 0)
@@ -385,6 +438,7 @@ namespace Yi.Abp.Domain.Managers
             if (sendResult.IsSuccess && IsCooldownEligibleEvent(message.EventType) && channel.CooldownMinutes > 0)
             {
                 _lastSentAt[cooldownKey] = sentAt;
+                PruneExpiredCooldownsIfNeeded(sentAt);
             }
 
             await PersistRecordSafeAsync(

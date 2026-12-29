@@ -91,17 +91,32 @@ namespace Yi.Abp.Domain.Managers
                     Content = new StringContent(payloadJson, Encoding.UTF8, "application/json")
                 };
 
-                using var response = await client.SendAsync(request, cancellationToken);
-                var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                var boundedBody = await NotificationHttpHelper.ReadBoundedResponseAsync(
+                    response.Content,
+                    NotificationHttpHelper.DefaultMaxResponseBytes,
+                    cancellationToken);
+                var responseBody = boundedBody.Content;
                 sw.Stop();
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    var snippet = TruncateAndRedact(responseBody, secret, targetUrl);
+                    var rawSnippet = boundedBody.IsTruncated ? $"{responseBody} [响应体已截断]" : responseBody;
+                    var snippet = TruncateAndRedact(rawSnippet, secret, targetUrl);
                     return new NotificationSendResult
                     {
                         IsSuccess = false,
                         ErrorMessage = $"{channel.ChannelType} Webhook 返回 HTTP {(int)response.StatusCode}：{snippet}",
+                        DurationMs = sw.ElapsedMilliseconds
+                    };
+                }
+
+                if (boundedBody.IsTruncated)
+                {
+                    return new NotificationSendResult
+                    {
+                        IsSuccess = false,
+                        ErrorMessage = $"{channel.ChannelType} Webhook 响应体超过上限（{NotificationHttpHelper.DefaultMaxResponseBytes} 字节）已截断，无法确认投递成功。",
                         DurationMs = sw.ElapsedMilliseconds
                     };
                 }

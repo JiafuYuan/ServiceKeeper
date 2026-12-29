@@ -306,6 +306,7 @@ namespace Yi.Abp.Web
             context.Services.AddHttpClient(NotificationHttpClientConsts.ClientName, client =>
             {
                 client.Timeout = NotificationHttpClientConsts.DefaultTimeout;
+                client.MaxResponseContentBufferSize = NotificationHttpClientConsts.MaxResponseContentBufferSize;
             }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
             {
                 AllowAutoRedirect = false

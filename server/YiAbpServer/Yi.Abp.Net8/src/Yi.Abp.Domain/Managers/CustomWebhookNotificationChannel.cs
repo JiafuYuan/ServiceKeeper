@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Volo.Abp.DependencyInjection;
 using Yi.Abp.Domain.Entities;
@@ -20,6 +21,10 @@ namespace Yi.Abp.Domain.Managers
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
+
+        private static readonly Regex TemplatePlaceholderRegex = new(
+            @"\{\{(serviceName|displayName|eventType|title|reason|occurredAt|recentErrorLogs|content)\}\}",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ILogger<CustomWebhookNotificationChannel> _logger;
@@ -46,6 +51,11 @@ namespace Yi.Abp.Domain.Managers
             try
             {
                 var config = NotificationConfigSanitizer.ParseAndValidateCustomWebhookConfig(channel.ConfigJson);
+                if (!string.IsNullOrEmpty(config.WebhookUrl))
+                {
+                    secretsToRedact.Add(config.WebhookUrl);
+                }
+
                 if (config.Headers != null)
                 {
                     foreach (var kv in config.Headers)
@@ -85,13 +95,17 @@ namespace Yi.Abp.Domain.Managers
                     }
                 }
 
-                using var response = await client.SendAsync(request, cancellationToken);
-                var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                var boundedBody = await NotificationHttpHelper.ReadBoundedResponseAsync(
+                    response.Content,
+                    NotificationHttpHelper.DefaultMaxResponseBytes,
+                    cancellationToken);
                 sw.Stop();
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    var snippet = NotificationConfigSanitizer.RedactErrorMessage(responseBody, secretsToRedact.ToArray());
+                    var rawSnippet = boundedBody.IsTruncated ? $"{boundedBody.Content} [响应体已截断]" : boundedBody.Content;
+                    var snippet = NotificationConfigSanitizer.RedactErrorMessage(rawSnippet, secretsToRedact.ToArray());
                     if (snippet.Length > 500)
                     {
                         snippet = snippet[..500] + "...";
@@ -161,15 +175,19 @@ namespace Yi.Abp.Domain.Managers
                 return isJsonContent ? EscapeForJsonString(safeRaw) : safeRaw;
             }
 
-            return config.BodyTemplate
-                .Replace("{{serviceName}}", FormatValue(message.ServiceName), StringComparison.Ordinal)
-                .Replace("{{displayName}}", FormatValue(message.DisplayName), StringComparison.Ordinal)
-                .Replace("{{eventType}}", FormatValue(message.EventType.ToString()), StringComparison.Ordinal)
-                .Replace("{{title}}", FormatValue(message.Title), StringComparison.Ordinal)
-                .Replace("{{reason}}", FormatValue(message.Reason), StringComparison.Ordinal)
-                .Replace("{{occurredAt}}", FormatValue(message.OccurredAt.ToString("yyyy-MM-dd HH:mm:ss")), StringComparison.Ordinal)
-                .Replace("{{recentErrorLogs}}", FormatValue(message.RecentErrorLogs), StringComparison.Ordinal)
-                .Replace("{{content}}", FormatValue(message.Content), StringComparison.Ordinal);
+            return TemplatePlaceholderRegex.Replace(config.BodyTemplate, match =>
+                match.Groups[1].Value switch
+                {
+                    "serviceName" => FormatValue(message.ServiceName),
+                    "displayName" => FormatValue(message.DisplayName),
+                    "eventType" => FormatValue(message.EventType.ToString()),
+                    "title" => FormatValue(message.Title),
+                    "reason" => FormatValue(message.Reason),
+                    "occurredAt" => FormatValue(message.OccurredAt.ToString("yyyy-MM-dd HH:mm:ss")),
+                    "recentErrorLogs" => FormatValue(message.RecentErrorLogs),
+                    "content" => FormatValue(message.Content),
+                    _ => match.Value
+                });
         }
 
         internal static string EscapeForJsonString(string value)

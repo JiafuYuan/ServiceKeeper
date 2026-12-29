@@ -333,6 +333,84 @@ public class AlertDispatcherTests : IDisposable
     }
 
     [Fact]
+    public async Task CooldownDictionary_AutomaticallyPrunesEntriesOlderThan1440MinutesAndRetainsActiveEntries()
+    {
+        var channelEntity = await SeedChannelAsync(
+            "冷却清理渠道",
+            NotificationChannelTypeEnum.Feishu,
+            cooldownMinutes: 120,
+            AlertEventTypeEnum.UpgradeFailed,
+            AlertEventTypeEnum.ServiceStoppedUnexpectedly);
+
+        var now = new DateTime(2026, 12, 27, 8, 0, 0);
+        var mockChannel = new FakeNotificationChannel(NotificationChannelTypeEnum.Feishu);
+        var uowManager = new ServiceUpgradeManagerTests.RecordingUnitOfWorkManager();
+        using var sp = BuildServiceProvider(uowManager, mockChannel);
+        var dispatcher = new AlertDispatcher(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<AlertDispatcher>.Instance,
+            clock: () => now);
+
+        // 1. 在 t0 写入一批过期候选键（含 UpgradeFailed 键，不会被 ServiceRecovered 清除）
+        var expiredServiceIds = Enumerable.Range(0, 130).Select(_ => Guid.NewGuid()).ToList();
+        foreach (var sid in expiredServiceIds)
+        {
+            await dispatcher.DispatchEventAsync(new AlertEventPayload
+            {
+                ServiceId = sid,
+                ServiceName = $"OldSvc-{sid:N}",
+                WorkDirectory = _workDir,
+                EventType = AlertEventTypeEnum.UpgradeFailed,
+                Reason = "历史升级失败"
+            });
+        }
+        Assert.Equal(130, dispatcher.CooldownEntryCount);
+
+        // 2. 在 t0 + 1400 分钟写入一条活跃键（距 t0+1500 仅 100 分钟，未过期且仍在 120 分钟冷却期内）
+        now = now.AddMinutes(1400);
+        var activeServiceId = Guid.NewGuid();
+        await dispatcher.DispatchEventAsync(new AlertEventPayload
+        {
+            ServiceId = activeServiceId,
+            ServiceName = "ActiveSvc",
+            WorkDirectory = _workDir,
+            EventType = AlertEventTypeEnum.UpgradeFailed,
+            Reason = "近期升级失败"
+        });
+        Assert.Equal(131, dispatcher.CooldownEntryCount);
+
+        // 3. 推进至 t0 + 1500 分钟（> 1440 分钟）：触发一次新事件分发，应自动清理全部 130 个过期键，仅保留活跃键与新键
+        now = now.AddMinutes(100);
+        var freshServiceId = Guid.NewGuid();
+        await dispatcher.DispatchEventAsync(new AlertEventPayload
+        {
+            ServiceId = freshServiceId,
+            ServiceName = "FreshSvc",
+            WorkDirectory = _workDir,
+            EventType = AlertEventTypeEnum.ServiceStoppedUnexpectedly,
+            Reason = "最新异常停止"
+        });
+
+        Assert.Equal(2, dispatcher.CooldownEntryCount);
+        Assert.True(dispatcher.ContainsCooldownEntry(channelEntity.Id, activeServiceId, AlertEventTypeEnum.UpgradeFailed));
+        Assert.True(dispatcher.ContainsCooldownEntry(channelEntity.Id, freshServiceId, AlertEventTypeEnum.ServiceStoppedUnexpectedly));
+        Assert.All(expiredServiceIds, sid =>
+            Assert.False(dispatcher.ContainsCooldownEntry(channelEntity.Id, sid, AlertEventTypeEnum.UpgradeFailed)));
+
+        // 验证保留的活跃键在 120 分钟冷却期内仍正常抑制重复告警
+        var sentCountBefore = mockChannel.ReceivedMessages.Count;
+        await dispatcher.DispatchEventAsync(new AlertEventPayload
+        {
+            ServiceId = activeServiceId,
+            ServiceName = "ActiveSvc",
+            WorkDirectory = _workDir,
+            EventType = AlertEventTypeEnum.UpgradeFailed,
+            Reason = "冷却期内重复升级失败"
+        });
+        Assert.Equal(sentCountBefore, mockChannel.ReceivedMessages.Count);
+    }
+
+    [Fact]
     public async Task AsyncQueue_PublishReturnsImmediately_IsolatesSlowAndFailingChannel_AndPersistsInShortUow()
     {
         var svc = await SeedServiceAsync("AsyncSvc");

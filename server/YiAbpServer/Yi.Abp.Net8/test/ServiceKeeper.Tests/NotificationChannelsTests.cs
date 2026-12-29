@@ -474,6 +474,187 @@ public class NotificationChannelsTests
                 configJson));
     }
 
+    // ==================== 6. Bounded Response (Major-2) ====================
+
+    [Fact]
+    public async Task ImWebhookChannel_Bounds5MbStreamingResponseReadAndAvoidsFullBuffering()
+    {
+        const int fiveMb = 5 * 1024 * 1024;
+        var countingStream = new CountingLargeStream(fiveMb, (byte)'A');
+        var handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(countingStream)
+            });
+
+        var channel = new ImWebhookNotificationChannel(
+            new StubHttpClientFactory(handler),
+            NullLogger<ImWebhookNotificationChannel>.Instance);
+
+        var entity = new NotificationChannelEntity(Guid.NewGuid())
+        {
+            Name = "超大响应飞书测试",
+            ChannelType = NotificationChannelTypeEnum.Feishu,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/large-body"
+            })
+        };
+
+        var result = await channel.SendAsync(entity, CreateSampleMessage());
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("截断", result.ErrorMessage);
+        Assert.True(countingStream.TotalBytesRead > 0);
+        Assert.True(
+            countingStream.TotalBytesRead <= NotificationHttpHelper.DefaultMaxResponseBytes + 8192,
+            $"IM Webhook 底层流实际读取 {countingStream.TotalBytesRead} 字节，超出有界上限。");
+    }
+
+    [Fact]
+    public async Task CustomWebhookChannel_Bounds5MbStreamingResponseReadAndAvoidsFullBuffering()
+    {
+        const int fiveMb = 5 * 1024 * 1024;
+        var countingStream = new CountingLargeStream(fiveMb, (byte)'E');
+        var handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StreamContent(countingStream)
+            });
+
+        var channel = new CustomWebhookNotificationChannel(
+            new StubHttpClientFactory(handler),
+            NullLogger<CustomWebhookNotificationChannel>.Instance);
+
+        var entity = new NotificationChannelEntity(Guid.NewGuid())
+        {
+            Name = "超大响应自定义Webhook测试",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://hooks.internal.local/v1/huge-error",
+                httpMethod = "POST"
+            })
+        };
+
+        var result = await channel.SendAsync(entity, CreateSampleMessage());
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("HTTP 500", result.ErrorMessage);
+        Assert.True(countingStream.TotalBytesRead > 0);
+        Assert.True(
+            countingStream.TotalBytesRead <= NotificationHttpHelper.DefaultMaxResponseBytes + 8192,
+            $"Custom Webhook 底层流实际读取 {countingStream.TotalBytesRead} 字节，超出有界上限。");
+    }
+
+    [Fact]
+    public async Task ReadBoundedResponseAsync_SafelyHandlesTruncatedMultiByteUtf8Tail()
+    {
+        // 每个 '中' 为 3 字节 UTF-8；10 字节将在第 4 个字符的第 1 字节处截断
+        var payload = Encoding.UTF8.GetBytes("中中中中中");
+        using var content = new StreamContent(new MemoryStream(payload));
+
+        var bounded = await NotificationHttpHelper.ReadBoundedResponseAsync(content, maxBytes: 10);
+
+        Assert.True(bounded.IsTruncated);
+        Assert.Equal(10, bounded.BytesRead);
+        Assert.Equal("中中中", bounded.Content);
+    }
+
+    // ==================== 7. Single-Pass Template & Redaction (Minor-1 & Minor-2) ====================
+
+    [Fact]
+    public void CustomWebhookChannel_RenderBody_SinglePassDoesNotDoubleExpandPlaceholders()
+    {
+        var config = new CustomWebhookChannelConfig
+        {
+            WebhookUrl = "https://hooks.example.com/alert",
+            HttpMethod = "POST",
+            ContentType = "application/json",
+            BodyTemplate = """{"reason":"{{reason}}","logs":"{{recentErrorLogs}}","content":"{{content}}"}"""
+        };
+
+        var msg = AlertDispatcher.BuildAlertMessage(
+            serviceId: Guid.NewGuid(),
+            serviceName: "OrderWorker",
+            displayName: "订单服务",
+            eventType: AlertEventTypeEnum.ServiceStoppedUnexpectedly,
+            customTitle: "Alert",
+            reason: "Reason with {{recentErrorLogs}}",
+            occurredAt: new DateTime(2026, 12, 29, 10, 30, 0),
+            recentErrorLogs: "stderr contains {{content}}");
+
+        var rendered = CustomWebhookNotificationChannel.RenderBody(config, msg);
+
+        using var doc = JsonDocument.Parse(rendered);
+        Assert.Equal("Reason with {{recentErrorLogs}}", doc.RootElement.GetProperty("reason").GetString());
+        Assert.Equal("stderr contains {{content}}", doc.RootElement.GetProperty("logs").GetString());
+        Assert.Contains("stderr contains {{content}}", doc.RootElement.GetProperty("content").GetString());
+    }
+
+    [Fact]
+    public async Task CustomWebhookChannel_RedactsWebhookUrlAndSensitiveHeadersOnErrorAndException()
+    {
+        const string webhookUrl = "https://opsuser:BasicPass999@hooks.internal.local/v1/alerts?api_key=QueryKey777&client_secret=ClientSec888";
+        const string authValue = "Bearer SuperSecretHeaderToken123";
+        const string apiKeyHeader = "HeaderApiKey456";
+
+        var entity = new NotificationChannelEntity(Guid.NewGuid())
+        {
+            Name = "脱敏验证自定义Webhook",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl,
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["Authorization"] = authValue,
+                    ["X-Api-Key"] = apiKeyHeader
+                }
+            })
+        };
+
+        // 1. HTTP 500 响应体回显完整 URL、Basic Auth、查询参数与敏感 Header
+        var httpErrorHandler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StringContent(
+                    $"Failed calling {webhookUrl} with {authValue} and {apiKeyHeader} and https://u2:p2@other.local/x?app_secret=OtherSec",
+                    Encoding.UTF8,
+                    "text/plain")
+            });
+        var ch1 = new CustomWebhookNotificationChannel(
+            new StubHttpClientFactory(httpErrorHandler),
+            NullLogger<CustomWebhookNotificationChannel>.Instance);
+
+        var r1 = await ch1.SendAsync(entity, CreateSampleMessage());
+        Assert.False(r1.IsSuccess);
+        Assert.DoesNotContain("BasicPass999", r1.ErrorMessage!);
+        Assert.DoesNotContain("QueryKey777", r1.ErrorMessage!);
+        Assert.DoesNotContain("ClientSec888", r1.ErrorMessage!);
+        Assert.DoesNotContain(authValue, r1.ErrorMessage!);
+        Assert.DoesNotContain(apiKeyHeader, r1.ErrorMessage!);
+        Assert.DoesNotContain("u2:p2", r1.ErrorMessage!);
+        Assert.DoesNotContain("OtherSec", r1.ErrorMessage!);
+
+        // 2. 底层抛出异常消息包含 URL 与敏感 Header
+        var throwingHandler = new StubHttpMessageHandler(_ =>
+            throw new HttpRequestException($"Connection failed to {webhookUrl} using {authValue} / {apiKeyHeader}"));
+        var ch2 = new CustomWebhookNotificationChannel(
+            new StubHttpClientFactory(throwingHandler),
+            NullLogger<CustomWebhookNotificationChannel>.Instance);
+
+        var r2 = await ch2.SendAsync(entity, CreateSampleMessage());
+        Assert.False(r2.IsSuccess);
+        Assert.DoesNotContain("BasicPass999", r2.ErrorMessage!);
+        Assert.DoesNotContain("QueryKey777", r2.ErrorMessage!);
+        Assert.DoesNotContain("ClientSec888", r2.ErrorMessage!);
+        Assert.DoesNotContain(authValue, r2.ErrorMessage!);
+        Assert.DoesNotContain(apiKeyHeader, r2.ErrorMessage!);
+        Assert.Contains(NotificationConfigSanitizer.SecretMask, r2.ErrorMessage!);
+    }
+
     // ==================== Test Doubles ====================
 
     private sealed class RecordingSmtpTransport : ISmtpClientTransport
@@ -540,5 +721,72 @@ public class NotificationChannelsTests
         public StubHttpClientFactory(HttpMessageHandler handler) => _handler = handler;
 
         public HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+    }
+
+    private sealed class CountingLargeStream : Stream
+    {
+        private readonly long _totalLength;
+        private readonly byte _fillByte;
+        private long _position;
+
+        public long TotalBytesRead { get; private set; }
+
+        public CountingLargeStream(long totalLength, byte fillByte)
+        {
+            _totalLength = totalLength;
+            _fillByte = fillByte;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _totalLength;
+        public override long Position
+        {
+            get => _position;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var remaining = _totalLength - _position;
+            if (remaining <= 0)
+            {
+                return 0;
+            }
+
+            var toCopy = (int)Math.Min(count, remaining);
+            Array.Fill(buffer, _fillByte, offset, toCopy);
+            _position += toCopy;
+            TotalBytesRead += toCopy;
+            return toCopy;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var remaining = _totalLength - _position;
+            if (remaining <= 0)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            var toCopy = (int)Math.Min(buffer.Length, remaining);
+            buffer.Span[..toCopy].Fill(_fillByte);
+            _position += toCopy;
+            TotalBytesRead += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(Read(buffer, offset, count));
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }
