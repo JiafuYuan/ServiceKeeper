@@ -12,6 +12,8 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public string ServiceName { get; set; } = string.Empty;
 
+        public ServiceDeployModeEnum DeployMode { get; set; } = ServiceDeployModeEnum.WindowsService;
+
         public string DisplayName { get; set; } = string.Empty;
 
         public string? Description { get; set; }
@@ -62,6 +64,8 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public ServiceStatusEnum? Status { get; set; }
 
+        public ServiceDeployModeEnum? DeployMode { get; set; }
+
         public bool? MonitorEnabled { get; set; }
 
         public int SkipCount { get; set; } = 1;
@@ -78,6 +82,8 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
         [StringLength(64, MinimumLength = 2, ErrorMessage = "服务名长度需为 2~64 位")]
         public string ServiceName { get; set; } = string.Empty;
 
+        public ServiceDeployModeEnum DeployMode { get; set; } = ServiceDeployModeEnum.WindowsService;
+
         [Required(ErrorMessage = "展示名称不能为空")]
         [StringLength(128)]
         public string DisplayName { get; set; } = string.Empty;
@@ -89,7 +95,6 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
         [StringLength(512)]
         public string WorkDirectory { get; set; } = string.Empty;
 
-        [Required(ErrorMessage = "主程序路径不能为空")]
         [StringLength(512)]
         public string ExecutablePath { get; set; } = string.Empty;
 
@@ -118,6 +123,14 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         [StringLength(64)]
         public string? CurrentVersion { get; set; }
+    }
+
+    /// <summary>
+    /// 更新托管服务升级保留白名单入参
+    /// </summary>
+    public class UpdatePreservePatternsInput
+    {
+        public List<string> PreservePatterns { get; set; } = new();
     }
 
     /// <summary>

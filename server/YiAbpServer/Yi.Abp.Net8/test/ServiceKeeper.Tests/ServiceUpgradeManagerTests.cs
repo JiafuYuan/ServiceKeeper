@@ -1026,6 +1026,87 @@ public class ServiceUpgradeManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task WebDirectoryMode_SupportsMirrorAndIncrementalOverlayWithoutCallingNssm()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "index.html"), "<h1>v1</h1>");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "old.js"), "legacy");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "cert.pfx"), "live-cert");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "keep-unlisted.txt"), "unlisted-file");
+
+        var service = await SeedServiceAsync(serviceName: "StaticWebPortal", currentVersion: "v1.0.0");
+        service.DeployMode = ServiceDeployModeEnum.WebDirectory;
+        service.PreservePatternsJson = "[\"**/*.pfx\"]";
+        await _serviceRepo.UpdateAsync(service);
+
+        var nssmCalled = false;
+        var fakeNssm = new MockUpgradeNssmExecutor
+        {
+            OnStart = () => nssmCalled = true,
+            AsyncStopHook = () =>
+            {
+                nssmCalled = true;
+                return Task.CompletedTask;
+            }
+        };
+        var fakeInspector = new MockProcessInspector(() => new ServiceProcessSnapshot { IsFound = false });
+        var clock = new DateTime(2026, 12, 30, 13, 30, 0);
+        var manager = BuildManager(fakeNssm, fakeInspector, backupClock: () => clock);
+
+        // 1. 增量覆盖模式：只覆盖/新增包内文件，绝不删除老目录里的其他文件
+        var patchZip = CreatePackageZip("web-patch.zip", new Dictionary<string, string>
+        {
+            ["index.html"] = "<h1>v1.1-patch</h1>",
+            ["patch.js"] = "patch-code"
+        });
+
+        var patchLog = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = patchZip,
+            TargetVersion = "v1.1.0",
+            IncrementalOverlay = true
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Succeeded, patchLog.Status);
+        Assert.False(nssmCalled);
+        Assert.Equal("<h1>v1.1-patch</h1>", await File.ReadAllTextAsync(Path.Combine(_workDir, "index.html")));
+        Assert.Equal("patch-code", await File.ReadAllTextAsync(Path.Combine(_workDir, "patch.js")));
+        Assert.True(File.Exists(Path.Combine(_workDir, "old.js")));
+        Assert.True(File.Exists(Path.Combine(_workDir, "keep-unlisted.txt")));
+        Assert.Equal("live-cert", await File.ReadAllTextAsync(Path.Combine(_workDir, "cert.pfx")));
+
+        // 2. 镜像替换模式：清理不在新包中的旧文件，但保留白名单 **/*.pfx 绝不删除
+        clock = new DateTime(2026, 12, 30, 13, 35, 0);
+        var v2Zip = CreatePackageZip("web-v2.zip", new Dictionary<string, string>
+        {
+            ["index.html"] = "<h1>v2</h1>"
+        });
+
+        var mirrorLog = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = service,
+            PackageZipPath = v2Zip,
+            TargetVersion = "v2.0.0",
+            IncrementalOverlay = false
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Succeeded, mirrorLog.Status);
+        Assert.False(nssmCalled);
+        Assert.Equal("<h1>v2</h1>", await File.ReadAllTextAsync(Path.Combine(_workDir, "index.html")));
+        Assert.False(File.Exists(Path.Combine(_workDir, "old.js")));
+        Assert.False(File.Exists(Path.Combine(_workDir, "keep-unlisted.txt")));
+        Assert.Equal("live-cert", await File.ReadAllTextAsync(Path.Combine(_workDir, "cert.pfx")));
+
+        // 3. 回滚到 v1.0.0 备份，同样不调用 NSSM
+        var rollbackLog = await manager.RollbackAsync(service, "2026-12-30_133000", restorePreservedFiles: false);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, rollbackLog.Status);
+        Assert.False(nssmCalled);
+        Assert.Equal("<h1>v1</h1>", await File.ReadAllTextAsync(Path.Combine(_workDir, "index.html")));
+        Assert.True(File.Exists(Path.Combine(_workDir, "old.js")));
+        Assert.Equal("live-cert", await File.ReadAllTextAsync(Path.Combine(_workDir, "cert.pfx")));
+    }
+
+    [Fact]
     public void DomainManagersAndAppService_StrictlyHaveSinglePublicConstructor()
     {
         var types = new[]

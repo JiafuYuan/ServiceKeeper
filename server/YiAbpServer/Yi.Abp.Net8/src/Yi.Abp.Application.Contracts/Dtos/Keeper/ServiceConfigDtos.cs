@@ -120,4 +120,38 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public string? ErrorMessage { get; set; }
     }
+
+    public class HostFsEntryDto
+    {
+        public string Name { get; set; } = string.Empty;
+
+        public string FullPath { get; set; } = string.Empty;
+
+        public bool IsDirectory { get; set; }
+
+        public bool IsDrive { get; set; }
+
+        public bool IsExecutable { get; set; }
+
+        public long SizeBytes { get; set; }
+
+        public DateTime? LastModifiedTime { get; set; }
+
+        public string? Description { get; set; }
+    }
+
+    public class HostFsListDto
+    {
+        public string CurrentPath { get; set; } = string.Empty;
+
+        public string? ParentPath { get; set; }
+
+        public bool IsDriveList { get; set; }
+
+        public bool IsTruncated { get; set; }
+
+        public int MaxEntries { get; set; }
+
+        public List<HostFsEntryDto> Items { get; set; } = new();
+    }
 }

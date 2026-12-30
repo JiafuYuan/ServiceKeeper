@@ -266,4 +266,30 @@ public class ZipPackageValidatorTests : IDisposable
 
         Assert.False(Directory.Exists(stagingDir));
     }
+
+    [Fact]
+    public async Task ValidateAndExtract_SupportsGbkChineseFilenamesWithoutFalseCollision()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var gbk = Encoding.GetEncoding(936);
+
+        var zipPath = Path.Combine(_tempDir, "gbk-chinese.zip");
+        using (var fs = File.Create(zipPath))
+        using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false, entryNameEncoding: gbk))
+        {
+            AddTextEntry(archive, "wwwroot/Template/租户分配终端.xlsx", "assign-content");
+            AddTextEntry(archive, "wwwroot/Template/租户回收终端.xlsx", "reclaim-content");
+        }
+
+        var validator = new ZipPackageValidator(_pathGuard, new ServiceKeeperOptions());
+        var stagingDir = Path.Combine(_tempDir, "staging-gbk");
+
+        var extractResult = await validator.ValidateAndExtractAsync(zipPath, stagingDir);
+
+        Assert.Equal(2, extractResult.FileEntryCount);
+        Assert.Contains("wwwroot/Template/租户分配终端.xlsx", extractResult.ExtractedFileRelativePaths);
+        Assert.Contains("wwwroot/Template/租户回收终端.xlsx", extractResult.ExtractedFileRelativePaths);
+        Assert.Equal("assign-content", await File.ReadAllTextAsync(Path.Combine(stagingDir, "wwwroot", "Template", "租户分配终端.xlsx")));
+        Assert.Equal("reclaim-content", await File.ReadAllTextAsync(Path.Combine(stagingDir, "wwwroot", "Template", "租户回收终端.xlsx")));
+    }
 }

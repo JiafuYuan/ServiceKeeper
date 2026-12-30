@@ -78,6 +78,12 @@ namespace Yi.Abp.Domain.Entities
                 : serviceName.Trim().ToUpperInvariant();
 
         /// <summary>
+        /// 部署模式（WindowsService = NSSM 托管服务；WebDirectory = 纯目录/Web 文件发布）
+        /// </summary>
+        [SugarColumn(DefaultValue = "0")]
+        public ServiceDeployModeEnum DeployMode { get; set; } = ServiceDeployModeEnum.WindowsService;
+
+        /// <summary>
         /// 展示名称
         /// </summary>
         [SugarColumn(Length = 128)]

@@ -47,6 +47,11 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
         /// 升级失败时是否自动回滚（不传时沿用服务默认配置）
         /// </summary>
         public bool? AutoRollbackOnFail { get; set; }
+
+        /// <summary>
+        /// 仅增量覆盖（true 时只覆盖/新增升级包内的文件，不删除目标目录中原有的其他文件；默认 false 为镜像替换）
+        /// </summary>
+        public bool IncrementalOverlay { get; set; } = false;
     }
 
     public class ExecuteRollbackInput

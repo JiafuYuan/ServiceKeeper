@@ -34,6 +34,222 @@ namespace Yi.Abp.Application.Services
             _monitorStore = monitorStore;
         }
 
+        private static readonly HashSet<string> ExecutableExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".bat", ".cmd", ".com", ".ps1"
+        };
+
+        [HttpGet("host-fs")]
+        [Permission(ServiceKeeperPermissions.ServiceList)]
+        public Task<HostFsListDto> BrowseHostFsAsync(
+            [FromQuery] string? path = null,
+            [FromQuery] string? mode = null)
+        {
+            const int maxEntries = 500;
+            var dirOnly = string.Equals(mode, "directory", StringComparison.OrdinalIgnoreCase);
+
+            // 空路径返回主机磁盘驱动器列表
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                var driveItems = new List<HostFsEntryDto>();
+                foreach (var drive in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (!drive.IsReady)
+                        {
+                            continue;
+                        }
+
+                        var label = string.IsNullOrWhiteSpace(drive.VolumeLabel)
+                            ? drive.DriveType.ToString()
+                            : drive.VolumeLabel;
+                        var freeGb = (drive.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0)).ToString("F1");
+                        var totalGb = (drive.TotalSize / (1024.0 * 1024.0 * 1024.0)).ToString("F1");
+
+                        driveItems.Add(new HostFsEntryDto
+                        {
+                            Name = drive.Name.TrimEnd('\\'),
+                            FullPath = drive.RootDirectory.FullName,
+                            IsDirectory = true,
+                            IsDrive = true,
+                            IsExecutable = false,
+                            SizeBytes = drive.TotalSize,
+                            Description = $"{label}（可用 {freeGb} GB / 共 {totalGb} GB）"
+                        });
+                    }
+                    catch
+                    {
+                        // 忽略不可访问的光驱或脱机盘符
+                    }
+                }
+
+                return Task.FromResult(new HostFsListDto
+                {
+                    CurrentPath = string.Empty,
+                    ParentPath = null,
+                    IsDriveList = true,
+                    IsTruncated = false,
+                    MaxEntries = maxEntries,
+                    Items = driveItems
+                });
+            }
+
+            var fullPath = NssmExecutor.ValidateWorkDirectory(path);
+            if (!Directory.Exists(fullPath))
+            {
+                throw new UserFriendlyException($"目录不存在：{fullPath}");
+            }
+
+            var dirInfo = new DirectoryInfo(fullPath);
+            var parentPath = dirInfo.Parent?.FullName;
+
+            var subDirs = new List<DirectoryInfo>();
+            var files = new List<FileInfo>();
+
+            try
+            {
+                foreach (var entry in dirInfo.EnumerateFileSystemInfos())
+                {
+                    try
+                    {
+                        if ((entry.Attributes & FileAttributes.System) != 0)
+                        {
+                            continue;
+                        }
+
+                        if (entry is DirectoryInfo subDir)
+                        {
+                            subDirs.Add(subDir);
+                        }
+                        else if (!dirOnly && entry is FileInfo file)
+                        {
+                            files.Add(file);
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略单个无权限条目
+                    }
+                }
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw new UserFriendlyException($"无权读取目录内容：{ex.Message}");
+            }
+
+            subDirs.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            files.Sort((a, b) =>
+            {
+                var aExec = ExecutableExtensions.Contains(a.Extension);
+                var bExec = ExecutableExtensions.Contains(b.Extension);
+                if (aExec != bExec)
+                {
+                    return aExec ? -1 : 1;
+                }
+
+                return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            });
+
+            var totalFound = subDirs.Count + files.Count;
+            var isTruncated = totalFound > maxEntries;
+            var items = new List<HostFsEntryDto>(Math.Min(totalFound, maxEntries));
+
+            foreach (var subDir in subDirs)
+            {
+                if (items.Count >= maxEntries)
+                {
+                    break;
+                }
+
+                items.Add(new HostFsEntryDto
+                {
+                    Name = subDir.Name,
+                    FullPath = subDir.FullName,
+                    IsDirectory = true,
+                    IsDrive = false,
+                    IsExecutable = false,
+                    SizeBytes = 0,
+                    LastModifiedTime = subDir.LastWriteTime
+                });
+            }
+
+            foreach (var file in files)
+            {
+                if (items.Count >= maxEntries)
+                {
+                    break;
+                }
+
+                long sizeBytes = 0;
+                DateTime? lastWrite = null;
+                try
+                {
+                    sizeBytes = file.Length;
+                    lastWrite = file.LastWriteTime;
+                }
+                catch
+                {
+                    // 忽略瞬时元数据异常
+                }
+
+                items.Add(new HostFsEntryDto
+                {
+                    Name = file.Name,
+                    FullPath = file.FullName,
+                    IsDirectory = false,
+                    IsDrive = false,
+                    IsExecutable = ExecutableExtensions.Contains(file.Extension),
+                    SizeBytes = sizeBytes,
+                    LastModifiedTime = lastWrite
+                });
+            }
+
+            return Task.FromResult(new HostFsListDto
+            {
+                CurrentPath = fullPath,
+                ParentPath = parentPath,
+                IsDriveList = false,
+                IsTruncated = isTruncated,
+                MaxEntries = maxEntries,
+                Items = items
+            });
+        }
+
+        [HttpGet("browse-directory")]
+        [Permission(ServiceKeeperPermissions.ServiceList)]
+        public async Task<ConfigDirectoryEntriesDto> BrowseDirectoryAsync(
+            [FromQuery] string workDirectory,
+            [FromQuery] string? subPath = null)
+        {
+            var fullWorkDir = NssmExecutor.ValidateWorkDirectory(workDirectory);
+            var result = await _configManager.ListEntriesAsync(
+                fullWorkDir,
+                preservePatternsJson: "[]",
+                subPath);
+
+            return new ConfigDirectoryEntriesDto
+            {
+                ServiceId = Guid.Empty,
+                ServiceName = string.Empty,
+                WorkDirectory = result.WorkDirectory,
+                CurrentSubPath = result.CurrentSubPath,
+                IsTruncated = result.IsTruncated,
+                MaxEntries = result.MaxEntries,
+                Items = result.Items.Select(item => new ConfigEntryDto
+                {
+                    RelativePath = item.RelativePath,
+                    Name = item.Name,
+                    IsDirectory = item.IsDirectory,
+                    SizeBytes = item.SizeBytes,
+                    LastModifiedTime = item.LastModifiedTime,
+                    IsPreserved = item.IsPreserved,
+                    IsBackupFile = item.IsBackupFile,
+                    IsEditable = item.IsEditable
+                }).ToList()
+            };
+        }
+
         [HttpGet("{serviceId:guid}/entries")]
         [Permission(ServiceKeeperPermissions.ConfigRead)]
         public async Task<ConfigDirectoryEntriesDto> GetEntriesAsync(

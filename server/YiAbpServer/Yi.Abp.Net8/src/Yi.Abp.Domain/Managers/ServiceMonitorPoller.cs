@@ -71,7 +71,7 @@ namespace Yi.Abp.Domain.Managers
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    if (!service.MonitorEnabled)
+                    if (service.DeployMode == ServiceDeployModeEnum.WebDirectory || !service.MonitorEnabled)
                     {
                         var existingDisabled = _store.GetSnapshot(service.Id);
                         var passiveSnapshot = new ServiceMonitorSnapshot

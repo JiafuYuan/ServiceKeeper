@@ -10,6 +10,10 @@ namespace Yi.Abp.Application.Contracts.IServices
     {
         Task<ConfigDirectoryEntriesDto> GetEntriesAsync(Guid serviceId, string? subPath = null);
 
+        Task<ConfigDirectoryEntriesDto> BrowseDirectoryAsync(string workDirectory, string? subPath = null);
+
+        Task<HostFsListDto> BrowseHostFsAsync(string? path = null, string? mode = null);
+
         Task<ConfigFileDto> GetFileAsync(Guid serviceId, string relativePath);
 
         Task<SaveConfigFileResultDto> SaveFileAsync(Guid serviceId, SaveConfigFileInput input);

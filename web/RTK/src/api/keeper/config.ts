@@ -78,6 +78,51 @@ export const getConfigEntries = (serviceId: string, subPath = "") => {
   );
 };
 
+export interface HostFsEntry {
+  name: string;
+  fullPath: string;
+  isDirectory: boolean;
+  isDrive: boolean;
+  isExecutable: boolean;
+  sizeBytes: number;
+  lastModifiedTime?: string | null;
+  description?: string | null;
+}
+
+export interface HostFsListResult {
+  currentPath: string;
+  parentPath?: string | null;
+  isDriveList: boolean;
+  isTruncated: boolean;
+  maxEntries: number;
+  items: HostFsEntry[];
+}
+
+/** 浏览本机磁盘与目录（用于选择工作目录或主程序文件） */
+export const browseHostFs = (
+  path = "",
+  mode: "directory" | "executable" = "directory"
+) => {
+  return http.request<{ data: HostFsListResult }>(
+    "get",
+    "/service-config/host-fs",
+    {
+      params: path ? { path, mode } : { mode }
+    }
+  );
+};
+
+/** 按工作目录路径浏览目录及文件列表（用于新增/编辑服务时可视化选择保留项） */
+export const browseWorkDirectory = (workDirectory: string, subPath = "") => {
+  return http.request<{ data: ConfigDirectoryEntries }>(
+    "get",
+    "/service-config/browse-directory",
+    {
+      params: subPath ? { workDirectory, subPath } : { workDirectory }
+    }
+  );
+};
+
 /** 读取托管服务配置文件内容（支持 .bak 只读预览） */
 export const getConfigFile = (serviceId: string, relativePath: string) => {
   return http.request<{ data: ConfigFileDetail }>(

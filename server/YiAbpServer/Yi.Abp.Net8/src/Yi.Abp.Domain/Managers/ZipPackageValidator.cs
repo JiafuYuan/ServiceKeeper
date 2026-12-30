@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Volo.Abp;
@@ -74,6 +75,7 @@ namespace Yi.Abp.Domain.Managers
         private const int StreamCopyBufferSize = 81920;
         private const int UnixFileTypeMask = 0xF000;
         private const int UnixSymlinkType = 0xA000;
+        private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
         private readonly IPathGuard _pathGuard;
         private readonly ServiceKeeperOptions _options;
@@ -194,7 +196,7 @@ namespace Yi.Abp.Domain.Managers
             ZipArchive archive;
             try
             {
-                archive = ZipFile.OpenRead(fullZipPath);
+                archive = OpenZipArchiveWithEncodingFallback(fullZipPath);
             }
             catch (InvalidDataException)
             {
@@ -532,6 +534,40 @@ namespace Yi.Abp.Domain.Managers
                 }
 
                 dirSet.Add(current);
+            }
+        }
+
+        internal static ZipArchive OpenZipArchiveWithEncodingFallback(string fullZipPath)
+        {
+            ZipArchive? utf8Archive = null;
+            try
+            {
+                utf8Archive = ZipFile.Open(fullZipPath, ZipArchiveMode.Read, StrictUtf8);
+                // 触发 Central Directory 读取与全部条目名解码，确保非 UTF-8 字节在此处触发回退
+                _ = utf8Archive.Entries.Count;
+                return utf8Archive;
+            }
+            catch (DecoderFallbackException)
+            {
+                utf8Archive?.Dispose();
+
+                Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+                Encoding fallbackEncoding;
+                try
+                {
+                    fallbackEncoding = Encoding.GetEncoding(936);
+                }
+                catch
+                {
+                    fallbackEncoding = Encoding.Default;
+                }
+
+                return ZipFile.Open(fullZipPath, ZipArchiveMode.Read, fallbackEncoding);
+            }
+            catch
+            {
+                utf8Archive?.Dispose();
+                throw;
             }
         }
 

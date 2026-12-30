@@ -30,6 +30,11 @@ namespace Yi.Abp.Domain.Managers
 
         public bool? AutoRollbackOnFailOverride { get; set; }
 
+        /// <summary>
+        /// 仅增量覆盖（true 时不删除目标目录中原有的旧文件，仅覆盖/新增升级包内文件）
+        /// </summary>
+        public bool IncrementalOverlay { get; set; }
+
         public string? OperatorName { get; set; }
 
         public Guid? OperatorId { get; set; }
@@ -241,6 +246,7 @@ namespace Yi.Abp.Domain.Managers
             var hasModifiedLiveDir = false;
             var failedAtPending = false;
             var autoRollbackEnabled = request.AutoRollbackOnFailOverride ?? service.AutoRollbackOnFail;
+            var isWebDirectory = service.DeployMode == ServiceDeployModeEnum.WebDirectory;
             int? livePid = null;
             var pipelineSucceeded = false;
 
@@ -270,11 +276,14 @@ namespace Yi.Abp.Domain.Managers
                         return $"校验通过并解压 {extractResult.FileEntryCount} 个文件至暂存目录{stripHint}，SHA256={extractResult.Sha256[..12]}...";
                     }, onFailure: () => failedAtPending = true);
 
-                    // 阶段 2：Stopping - 停服并轮询确认进程退出与文件锁释放
-                    await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
+                    // 阶段 2：Stopping - Windows 服务模式需停服并确认文件锁释放；Web 目录发布模式自动跳过
+                    if (!isWebDirectory)
                     {
-                        return await StopAndConfirmUnlockedAsync(service, cancellationToken);
-                    });
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
+                        {
+                            return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                        });
+                    }
 
                     // 阶段 3：BackingUp - 生成日期备份
                     await RunStepAsync(log, steps, UpgradeStatusEnum.BackingUp, "创建现网日期备份", async () =>
@@ -284,8 +293,11 @@ namespace Yi.Abp.Domain.Managers
                         return $"备份已生成：{backupInfo.RelativePath}（{backupInfo.FileCount} 个文件，{backupInfo.ArchiveSizeBytes} 字节）";
                     });
 
-                    // 阶段 4：Deploying - 按保留白名单差异替换程序文件
-                    await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "按保留白名单部署新版本文件", async () =>
+                    // 阶段 4：Deploying - 按保留白名单部署新版本文件（支持镜像替换或仅增量覆盖）
+                    var deployStepName = request.IncrementalOverlay
+                        ? "按保留白名单增量覆盖目录文件"
+                        : "按保留白名单部署新版本文件";
+                    await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, deployStepName, async () =>
                     {
                         hasModifiedLiveDir = true;
                         var deploySummary = await DeployFromStagingAsync(
@@ -295,34 +307,38 @@ namespace Yi.Abp.Domain.Managers
                             preserveExistingFiles: true,
                             savePreservedAsNew: true,
                             skippedFiles,
-                            cancellationToken);
+                            cancellationToken,
+                            cleanStaleFiles: !request.IncrementalOverlay);
 
                         log.SkippedFilesJson = SerializeJson(skippedFiles);
-                        return $"已清理旧文件 {deploySummary.DeletedFiles} 个、部署新文件 {deploySummary.CopiedFiles} 个、保留现网文件并另存 .new {deploySummary.PreservedSavedAsNew} 个、补建缺失保留文件 {deploySummary.CreatedMissingPreserved} 个。";
+                        var modeNote = request.IncrementalOverlay ? "【增量覆盖模式】" : string.Empty;
+                        return $"{modeNote}已清理旧文件 {deploySummary.DeletedFiles} 个、部署新文件 {deploySummary.CopiedFiles} 个、保留现网文件并另存 .new {deploySummary.PreservedSavedAsNew} 个、补建缺失保留文件 {deploySummary.CreatedMissingPreserved} 个。";
                     });
 
-                    // 阶段 5：Starting - 启动服务
-                    await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
+                    // 阶段 5 & 6：Starting / HealthChecking - 仅 Windows 服务模式执行
+                    if (!isWebDirectory)
                     {
-                        var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
-                        if (!startResult.IsSuccess)
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
                         {
-                            var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
-                                ? startResult.ErrorMessage
-                                : $"ExitCode={startResult.ExitCode}";
-                            throw new InvalidOperationException($"启动服务失败：{detail}");
-                        }
+                            var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                            if (!startResult.IsSuccess)
+                            {
+                                var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
+                                    ? startResult.ErrorMessage
+                                    : $"ExitCode={startResult.ExitCode}";
+                                throw new InvalidOperationException($"启动服务失败：{detail}");
+                            }
 
-                        return "NSSM 启动命令执行成功。";
-                    });
+                            return "NSSM 启动命令执行成功。";
+                        });
 
-                    // 阶段 6：HealthChecking - 健康观察窗口
-                    await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "健康检查观察窗口", async () =>
-                    {
-                        var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
-                        livePid = healthResult.LivePid;
-                        return healthResult.Message;
-                    });
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "健康检查观察窗口", async () =>
+                        {
+                            var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
+                            livePid = healthResult.LivePid;
+                            return healthResult.Message;
+                        });
+                    }
 
                     pipelineSucceeded = true;
                 }
@@ -451,14 +467,18 @@ namespace Yi.Abp.Domain.Managers
 
                     try
                     {
+                        var finalStatus = isWebDirectory ? ServiceStatusEnum.Unknown : ServiceStatusEnum.Running;
                         await UpdateServiceMetadataAfterSuccessAsync(
                             service,
                             log.TargetVersion,
-                            ServiceStatusEnum.Running,
+                            finalStatus,
                             livePid,
                             now,
                             request.OperatorId);
-                        SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, livePid, now);
+                        if (!isWebDirectory)
+                        {
+                            SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, livePid, now);
+                        }
                     }
                     catch (Exception metaEx)
                     {
@@ -564,6 +584,7 @@ namespace Yi.Abp.Domain.Managers
                 CreationTime = DateTime.Now
             };
 
+            var isWebDirectory = service.DeployMode == ServiceDeployModeEnum.WebDirectory;
             int? livePid = null;
             var pipelineSucceeded = false;
 
@@ -586,11 +607,14 @@ namespace Yi.Abp.Domain.Managers
                             : $"历史备份 \"{verifiedBackup.BackupId}\" SHA256 校验通过并解压 {fileCount} 个文件。";
                     });
 
-                    // 2. 停服并确认文件锁释放
-                    await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
+                    // 2. 停服并确认文件锁释放（仅 Windows 服务模式执行）
+                    if (!isWebDirectory)
                     {
-                        return await StopAndConfirmUnlockedAsync(service, cancellationToken);
-                    });
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.Stopping, "停止服务并确认文件锁释放", async () =>
+                        {
+                            return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                        });
+                    }
 
                     // 3. 部署还原历史备份文件
                     await RunStepAsync(log, steps, UpgradeStatusEnum.Deploying, "还原历史备份文件", async () =>
@@ -611,28 +635,30 @@ namespace Yi.Abp.Domain.Managers
                         return $"已清理文件 {deploySummary.DeletedFiles} 个、还原文件 {deploySummary.CopiedFiles} 个{preserveNote}。";
                     });
 
-                    // 4. 启动服务
-                    await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
+                    // 4 & 5. 启动服务与健康观察（仅 Windows 服务模式执行）
+                    if (!isWebDirectory)
                     {
-                        var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
-                        if (!startResult.IsSuccess)
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
                         {
-                            var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
-                                ? startResult.ErrorMessage
-                                : $"ExitCode={startResult.ExitCode}";
-                            throw new InvalidOperationException($"回滚后启动服务失败：{detail}");
-                        }
+                            var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                            if (!startResult.IsSuccess)
+                            {
+                                var detail = !string.IsNullOrWhiteSpace(startResult.ErrorMessage)
+                                    ? startResult.ErrorMessage
+                                    : $"ExitCode={startResult.ExitCode}";
+                                throw new InvalidOperationException($"回滚后启动服务失败：{detail}");
+                            }
 
-                        return "NSSM 启动命令执行成功。";
-                    });
+                            return "NSSM 启动命令执行成功。";
+                        });
 
-                    // 5. 健康观察
-                    await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "回滚后健康检查观察", async () =>
-                    {
-                        var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
-                        livePid = healthResult.LivePid;
-                        return healthResult.Message;
-                    });
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "回滚后健康检查观察", async () =>
+                        {
+                            var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
+                            livePid = healthResult.LivePid;
+                            return healthResult.Message;
+                        });
+                    }
 
                     pipelineSucceeded = true;
                 }
@@ -686,14 +712,18 @@ namespace Yi.Abp.Domain.Managers
 
                     try
                     {
+                        var finalStatus = isWebDirectory ? ServiceStatusEnum.Unknown : ServiceStatusEnum.Running;
                         await UpdateServiceMetadataAfterSuccessAsync(
                             service,
                             verifiedBackup.Manifest?.Version,
-                            ServiceStatusEnum.Running,
+                            finalStatus,
                             livePid,
                             now,
                             request.OperatorId);
-                        SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, livePid, now);
+                        if (!isWebDirectory)
+                        {
+                            SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, livePid, now);
+                        }
                     }
                     catch (Exception metaEx)
                     {
@@ -741,6 +771,7 @@ namespace Yi.Abp.Domain.Managers
         {
             var rollbackStaging = BuildStagingDirectory($"{log.Id:N}_autorollback");
             var rollbackSkipped = new List<SkippedPreserveFileRecord>();
+            var isWebDirectory = service.DeployMode == ServiceDeployModeEnum.WebDirectory;
             int? livePid = null;
             try
             {
@@ -759,10 +790,13 @@ namespace Yi.Abp.Domain.Managers
                         : $"已校验并解压本次备份 \"{backupInfo.BackupId}\"（{fileCount} 个文件）。";
                 });
 
-                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Stop", "自动回滚 - 停服与解文件锁确认", async () =>
+                if (!isWebDirectory)
                 {
-                    return await StopAndConfirmUnlockedAsync(service, cancellationToken);
-                });
+                    await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Stop", "自动回滚 - 停服与解文件锁确认", async () =>
+                    {
+                        return await StopAndConfirmUnlockedAsync(service, cancellationToken);
+                    });
+                }
 
                 await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Deploy", "自动回滚 - 还原旧版本程序文件", async () =>
                 {
@@ -777,23 +811,26 @@ namespace Yi.Abp.Domain.Managers
                     return $"已清理新增文件 {summary.DeletedFiles} 个、还原旧版本文件 {summary.CopiedFiles} 个，保护现网保留文件 {summary.PreservedSkipped} 个。";
                 });
 
-                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Start", "自动回滚 - 重新启动服务", async () =>
+                if (!isWebDirectory)
                 {
-                    var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
-                    if (!startResult.IsSuccess)
+                    await RunAutoRollbackSubStepAsync(steps, "AutoRollback:Start", "自动回滚 - 重新启动服务", async () =>
                     {
-                        throw new InvalidOperationException($"自动回滚启动服务失败：{startResult.ErrorMessage}");
-                    }
+                        var startResult = await _nssmExecutor.StartAsync(service.ServiceName, cancellationToken);
+                        if (!startResult.IsSuccess)
+                        {
+                            throw new InvalidOperationException($"自动回滚启动服务失败：{startResult.ErrorMessage}");
+                        }
 
-                    return "自动回滚后服务已启动。";
-                });
+                        return "自动回滚后服务已启动。";
+                    });
 
-                await RunAutoRollbackSubStepAsync(steps, "AutoRollback:HealthCheck", "自动回滚 - 健康观察确认", async () =>
-                {
-                    var health = await VerifyServiceHealthyAsync(service, cancellationToken);
-                    livePid = health.LivePid;
-                    return health.Message;
-                });
+                    await RunAutoRollbackSubStepAsync(steps, "AutoRollback:HealthCheck", "自动回滚 - 健康观察确认", async () =>
+                    {
+                        var health = await VerifyServiceHealthyAsync(service, cancellationToken);
+                        livePid = health.LivePid;
+                        return health.Message;
+                    });
+                }
 
                 return (true, livePid, null);
             }
@@ -892,7 +929,8 @@ namespace Yi.Abp.Domain.Managers
             bool preserveExistingFiles,
             bool savePreservedAsNew,
             List<SkippedPreserveFileRecord> skippedFiles,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool cleanStaleFiles = true)
         {
             var patterns = _preserveMatcher.ParsePatterns(preservePatternsJson);
             var deletedFiles = 0;
@@ -901,39 +939,42 @@ namespace Yi.Abp.Domain.Managers
             var preservedSkipped = 0;
             var createdMissingPreserved = 0;
 
-            // 第一步：遍历现网 WorkDirectory（严禁跟随 ReparsePoint/Junction），删除未命中保留白名单的旧文件与变空的非保留目录
-            var existingFiles = new List<(string FullPath, string RelPath)>();
-            var existingDirs = new List<(string FullPath, string RelPath, int Depth)>();
-            CollectNonReparseEntries(normalizedWorkDir, existingFiles, existingDirs, cancellationToken);
-
-            foreach (var (fullPath, relPath) in existingFiles)
+            // 第一步：仅在镜像替换模式（cleanStaleFiles = true）下清理未命中保留白名单的旧文件与变空目录；增量覆盖模式不删除任何老文件
+            if (cleanStaleFiles)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                var existingFiles = new List<(string FullPath, string RelPath)>();
+                var existingDirs = new List<(string FullPath, string RelPath, int Depth)>();
+                CollectNonReparseEntries(normalizedWorkDir, existingFiles, existingDirs, cancellationToken);
 
-                var isPreserved = _preserveMatcher.IsMatch(relPath, patterns, isDirectory: false);
-                if (isPreserved && preserveExistingFiles)
+                foreach (var (fullPath, relPath) in existingFiles)
                 {
-                    continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var isPreserved = _preserveMatcher.IsMatch(relPath, patterns, isDirectory: false);
+                    if (isPreserved && preserveExistingFiles)
+                    {
+                        continue;
+                    }
+
+                    await DeleteFileWithRetryAsync(fullPath, cancellationToken);
+                    deletedFiles++;
                 }
 
-                await DeleteFileWithRetryAsync(fullPath, cancellationToken);
-                deletedFiles++;
-            }
-
-            // 自底向上清理已变空的非保留目录
-            foreach (var (fullPath, relPath, _) in existingDirs.OrderByDescending(d => d.Depth))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var isPreservedDir = _preserveMatcher.IsMatch(relPath, patterns, isDirectory: true);
-                if (isPreservedDir && preserveExistingFiles)
+                // 自底向上清理已变空的非保留目录
+                foreach (var (fullPath, relPath, _) in existingDirs.OrderByDescending(d => d.Depth))
                 {
-                    continue;
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                if (Directory.Exists(fullPath) && !IsReparsePoint(fullPath) && !HasAnyFileSystemEntry(fullPath))
-                {
-                    await DeleteEmptyDirectoryWithRetryAsync(fullPath, cancellationToken);
+                    var isPreservedDir = _preserveMatcher.IsMatch(relPath, patterns, isDirectory: true);
+                    if (isPreservedDir && preserveExistingFiles)
+                    {
+                        continue;
+                    }
+
+                    if (Directory.Exists(fullPath) && !IsReparsePoint(fullPath) && !HasAnyFileSystemEntry(fullPath))
+                    {
+                        await DeleteEmptyDirectoryWithRetryAsync(fullPath, cancellationToken);
+                    }
                 }
             }
 

@@ -30,6 +30,7 @@ export interface ExecuteUpgradePayload {
   targetVersion?: string;
   stripTopLevelDirectory: boolean;
   autoRollbackOnFail?: boolean;
+  incrementalOverlay?: boolean;
 }
 
 export interface ExecuteRollbackPayload {

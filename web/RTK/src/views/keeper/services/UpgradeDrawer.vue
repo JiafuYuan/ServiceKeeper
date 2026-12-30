@@ -2,6 +2,11 @@
 import { ref, computed, watch } from "vue";
 import { ElMessageBox, type UploadRequestOptions } from "element-plus";
 import { message } from "@/utils/message";
+import PreservePickerDialog from "./PreservePickerDialog.vue";
+import {
+  updateManagedServicePreservePatterns,
+  type ServiceDeployMode
+} from "@/api/keeper/service";
 import {
   uploadUpgradePackage,
   executeServiceUpgrade,
@@ -13,6 +18,7 @@ import {
 export interface UpgradeDrawerServiceTarget {
   id: string;
   serviceName: string;
+  deployMode?: ServiceDeployMode;
   displayName?: string;
   currentVersion?: string | null;
   preservePatterns?: string[];
@@ -29,12 +35,17 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "update:visible", val: boolean): void;
   (e: "completed", detail: ServiceUpgradeLogDetail): void;
+  (e: "preserve-updated"): void;
 }>();
 
 const drawerVisible = computed({
   get: () => props.visible,
   set: val => emit("update:visible", val)
 });
+
+const pickerVisible = ref(false);
+const savingPreserve = ref(false);
+const activePreservePatterns = ref<string[]>([]);
 
 const uploading = ref(false);
 const uploadProgress = ref(0);
@@ -44,6 +55,10 @@ const uploadedPkg = ref<UploadedPackageInfo | null>(null);
 const targetVersion = ref("");
 const stripTopLevelDirectory = ref(false);
 const autoRollbackOnFail = ref(true);
+const incrementalOverlay = ref(false);
+const isWebDirectory = computed(
+  () => props.service?.deployMode === "WebDirectory"
+);
 
 const executing = ref(false);
 const executeError = ref("");
@@ -110,9 +125,29 @@ function resetState() {
   targetVersion.value = "";
   stripTopLevelDirectory.value = false;
   autoRollbackOnFail.value = props.service?.autoRollbackOnFail ?? true;
+  incrementalOverlay.value = false;
   executing.value = false;
   executeError.value = "";
   executionResult.value = null;
+  activePreservePatterns.value = [...(props.service?.preservePatterns || [])];
+}
+
+async function handleSavePreservePatterns(patterns: string[]) {
+  if (!props.service) return;
+  savingPreserve.value = true;
+  try {
+    const res = await updateManagedServicePreservePatterns(
+      props.service.id,
+      patterns
+    );
+    activePreservePatterns.value = res.data.preservePatterns || [];
+    message("升级保留白名单已更新，本次升级将立即生效", { type: "success" });
+    emit("preserve-updated");
+  } catch (err: any) {
+    message(extractErrorMessage(err, "更新保留白名单失败"), { type: "error" });
+  } finally {
+    savingPreserve.value = false;
+  }
 }
 
 async function handleUploadRequest(options: UploadRequestOptions) {
@@ -157,16 +192,22 @@ async function handleExecuteUpgrade() {
   const versionTip = targetVersion.value.trim()
     ? `目标版本：${targetVersion.value.trim()}，`
     : "";
+  const modeTip = incrementalOverlay.value
+    ? "【增量覆盖：不删除老目录其他文件】"
+    : "【镜像替换：受白名单保护】";
+  const flowTip = isWebDirectory.value
+    ? `将依次执行日期备份与目录文件替换${modeTip}（纯目录发布，跳过停服/启服）。`
+    : `将依次执行停服、日期备份、目录文件部署${modeTip}、启动与健康观察。`;
   const rollbackTip = autoRollbackOnFail.value
-    ? "启动或健康观察失败将自动回滚至本次日期备份。"
+    ? "失败时将自动回滚至本次日期备份。"
     : "已关闭失败自动回滚，请注意风险。";
 
   try {
     await ElMessageBox.confirm(
-      `确定对服务「${props.service.serviceName}」执行安全升级吗？${versionTip}将依次执行停服、日期备份、保留白名单差异部署、启动与健康观察。${rollbackTip}`,
-      "确认开始安全升级",
+      `确定对「${props.service.serviceName}」执行安全发布吗？${versionTip}${flowTip}${rollbackTip}`,
+      "确认开始安全发布",
       {
-        confirmButtonText: "确认开始升级",
+        confirmButtonText: "确认开始发布",
         cancelButtonText: "取消",
         type: "warning"
       }
@@ -184,7 +225,8 @@ async function handleExecuteUpgrade() {
       packageToken: uploadedPkg.value.packageToken,
       targetVersion: targetVersion.value.trim() || undefined,
       stripTopLevelDirectory: stripTopLevelDirectory.value,
-      autoRollbackOnFail: autoRollbackOnFail.value
+      autoRollbackOnFail: autoRollbackOnFail.value,
+      incrementalOverlay: incrementalOverlay.value
     });
     executionResult.value = res.data;
 
@@ -231,28 +273,51 @@ watch(
     <div v-if="service" class="flex flex-col gap-4">
       <!-- 服务基本信息 -->
       <el-descriptions :column="2" border size="small">
-        <el-descriptions-item label="服务名">
+        <el-descriptions-item label="服务/项目名">
           <span class="font-mono font-medium">{{ service.serviceName }}</span>
+          <el-tag
+            v-if="isWebDirectory"
+            size="small"
+            type="primary"
+            effect="light"
+            class="ml-2"
+          >
+            Web / 目录发布
+          </el-tag>
         </el-descriptions-item>
         <el-descriptions-item label="当前版本">
           {{ service.currentVersion || "-" }}
         </el-descriptions-item>
-        <el-descriptions-item label="停服超时">
-          {{ service.stopTimeoutSeconds ?? 30 }} 秒
-        </el-descriptions-item>
-        <el-descriptions-item label="健康观察窗口">
-          {{ service.healthCheckSeconds ?? 15 }} 秒
-        </el-descriptions-item>
+        <template v-if="!isWebDirectory">
+          <el-descriptions-item label="停服超时">
+            {{ service.stopTimeoutSeconds ?? 30 }} 秒
+          </el-descriptions-item>
+          <el-descriptions-item label="健康观察窗口">
+            {{ service.healthCheckSeconds ?? 15 }} 秒
+          </el-descriptions-item>
+        </template>
       </el-descriptions>
 
-      <!-- 保留白名单预览 -->
+      <!-- 保留白名单预览与可视化选择 -->
       <div class="border border-gray-200 dark:border-gray-700 rounded p-3">
-        <div class="text-xs font-medium text-gray-600 dark:text-gray-300 mb-2">
-          当前升级保留白名单（现网已存在文件绝不覆盖，新包同名文件自动另存为 <code>.new</code>）
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <div class="text-xs font-medium text-gray-600 dark:text-gray-300">
+            当前升级保留白名单（不覆盖、不删除线上独有文件如 <code>.pfx</code>，新包同名文件另存为 <code>.new</code>）
+          </div>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="savingPreserve"
+            :disabled="executing"
+            @click="pickerVisible = true"
+          >
+            从老目录选择
+          </el-button>
         </div>
         <div class="flex flex-wrap gap-1.5">
           <el-tag
-            v-for="pattern in service.preservePatterns || []"
+            v-for="pattern in activePreservePatterns"
             :key="pattern"
             size="small"
             type="success"
@@ -261,13 +326,21 @@ watch(
             {{ pattern }}
           </el-tag>
           <span
-            v-if="!service.preservePatterns || service.preservePatterns.length === 0"
+            v-if="activePreservePatterns.length === 0"
             class="text-xs text-gray-400"
           >
-            默认保留规则（appsettings.json / appsettings.*.json / logs/** / data/**）
+            暂未配置保留白名单（点击右侧「从老目录选择」勾选需保护的目录与文件）
           </span>
         </div>
       </div>
+
+      <PreservePickerDialog
+        v-model:visible="pickerVisible"
+        :service-id="service.id"
+        :model-value="activePreservePatterns"
+        title="从老程序目录选择不替换 / 不删除的目录和文件"
+        @confirm="handleSavePreservePatterns"
+      />
 
       <!-- 第一步：上传与安全预检 -->
       <div class="border border-gray-200 dark:border-gray-700 rounded p-3 flex flex-col gap-3">
@@ -358,6 +431,19 @@ watch(
               clearable
               :disabled="executing"
             />
+          </el-form-item>
+          <el-form-item label="文件替换方式">
+            <el-radio-group v-model="incrementalOverlay" :disabled="executing">
+              <el-radio-button :value="false">镜像替换（推荐）</el-radio-button>
+              <el-radio-button :value="true">仅增量覆盖</el-radio-button>
+            </el-radio-group>
+            <div class="text-xs text-gray-400 mt-1 w-full">
+              {{
+                incrementalOverlay
+                  ? "只覆盖/新增压缩包内的文件，绝不删除老目录中的其他文件（适合局部补丁/增量更新）"
+                  : "按新包完整同步目录，清理旧文件但严格保护上方保留白名单中的目录与文件"
+              }}
+            </div>
           </el-form-item>
           <el-form-item label="剥离单层顶层目录">
             <el-switch

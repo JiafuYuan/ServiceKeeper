@@ -10,9 +10,12 @@ export type ServiceStatus =
   | "Paused"
   | "Error";
 
+export type ServiceDeployMode = "WindowsService" | "WebDirectory";
+
 export interface ManagedServiceItem {
   id: string;
   serviceName: string;
+  deployMode: ServiceDeployMode;
   displayName: string;
   description?: string | null;
   workDirectory: string;
@@ -37,6 +40,7 @@ export interface ManagedServiceItem {
 
 export interface ManagedServiceFormModel {
   serviceName: string;
+  deployMode: ServiceDeployMode;
   displayName: string;
   description?: string;
   workDirectory: string;
@@ -177,5 +181,17 @@ export const refreshManagedServiceStatus = (id: string) => {
   return http.request<{ data: ManagedServiceItem }>(
     "post",
     `/managed-service/${id}/refresh-status`
+  );
+};
+
+/** 仅更新托管服务的升级保留白名单 */
+export const updateManagedServicePreservePatterns = (
+  id: string,
+  preservePatterns: string[]
+) => {
+  return http.request<{ data: ManagedServiceItem }>(
+    "put",
+    `/managed-service/${id}/preserve-patterns`,
+    { data: { preservePatterns } }
   );
 };

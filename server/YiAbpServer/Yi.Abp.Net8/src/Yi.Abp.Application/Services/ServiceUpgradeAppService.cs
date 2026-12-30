@@ -221,6 +221,7 @@ namespace Yi.Abp.Application.Services
                 TargetVersion = input.TargetVersion,
                 StripTopLevelDirectory = input.StripTopLevelDirectory,
                 AutoRollbackOnFailOverride = input.AutoRollbackOnFail,
+                IncrementalOverlay = input.IncrementalOverlay,
                 OperatorName = ResolveOperatorName(),
                 OperatorId = _currentUser.Id
             });

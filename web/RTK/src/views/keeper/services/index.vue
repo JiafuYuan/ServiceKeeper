@@ -170,6 +170,52 @@ const INSTALLED_STATUSES: ServiceStatus[] = [
   "Paused"
 ];
 
+function isServiceInstalled(row: ManagedServiceItem): boolean {
+  return INSTALLED_STATUSES.includes(row.lastKnownStatus);
+}
+
+function canInstall(row: ManagedServiceItem): boolean {
+  return (
+    Boolean(nssmInfo.value?.isAvailable) &&
+    !isServiceInstalled(row)
+  );
+}
+
+function canStart(row: ManagedServiceItem): boolean {
+  return (
+    Boolean(nssmInfo.value?.isAvailable) &&
+    (row.lastKnownStatus === "Stopped" || row.lastKnownStatus === "Paused")
+  );
+}
+
+function canStop(row: ManagedServiceItem): boolean {
+  return (
+    Boolean(nssmInfo.value?.isAvailable) &&
+    (row.lastKnownStatus === "Running" || row.lastKnownStatus === "Paused")
+  );
+}
+
+function canRestart(row: ManagedServiceItem): boolean {
+  return (
+    Boolean(nssmInfo.value?.isAvailable) &&
+    (row.lastKnownStatus === "Running" || row.lastKnownStatus === "Paused")
+  );
+}
+
+function canUninstall(row: ManagedServiceItem): boolean {
+  return (
+    Boolean(nssmInfo.value?.isAvailable) &&
+    (row.lastKnownStatus === "Stopped" ||
+      row.lastKnownStatus === "Running" ||
+      row.lastKnownStatus === "Paused")
+  );
+}
+
+function canDelete(row: ManagedServiceItem): boolean {
+  if (row.deployMode === "WebDirectory") return true;
+  return !isServiceInstalled(row);
+}
+
 function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceItem) {
   const isEditInstalled =
     mode === "编辑" &&
@@ -178,6 +224,7 @@ function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceIt
 
   const formModel: ManagedServiceFormModel = {
     serviceName: row?.serviceName ?? "",
+    deployMode: row?.deployMode ?? "WindowsService",
     displayName: row?.displayName ?? "",
     description: row?.description ?? "",
     workDirectory: row?.workDirectory ?? "",
@@ -199,9 +246,10 @@ function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceIt
     title: `${mode}托管服务`,
     props: {
       formInline: formModel,
-      disableServiceName: isEditInstalled
+      disableServiceName: isEditInstalled,
+      serviceId: row?.id
     },
-    width: "700px",
+    width: "780px",
     draggable: true,
     fullscreen: deviceDetection(),
     fullscreenIcon: true,
@@ -210,7 +258,8 @@ function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceIt
       h(ServiceForm, {
         ref: formRef,
         formInline: formModel,
-        disableServiceName: isEditInstalled
+        disableServiceName: isEditInstalled,
+        serviceId: row?.id
       }),
     beforeSure: (done, { options }) => {
       const formInstance = formRef.value?.getRef();
@@ -285,6 +334,7 @@ function openUpgradeDrawer(row: ManagedServiceItem) {
   upgradeTarget.value = {
     id: row.id,
     serviceName: row.serviceName,
+    deployMode: row.deployMode,
     displayName: row.displayName,
     currentVersion: row.currentVersion,
     preservePatterns: row.preservePatterns,
@@ -533,7 +583,17 @@ onMounted(() => {
           @page-current-change="handleCurrentChange"
         >
           <template #serviceName="{ row }">
-            <div class="font-mono font-medium">{{ row.serviceName }}</div>
+            <div class="flex items-center gap-1.5">
+              <span class="font-mono font-medium">{{ row.serviceName }}</span>
+              <el-tag
+                v-if="row.deployMode === 'WebDirectory'"
+                size="small"
+                type="primary"
+                effect="plain"
+              >
+                Web目录
+              </el-tag>
+            </div>
             <div v-if="row.description" class="text-xs text-gray-400 truncate">
               {{ row.description }}
             </div>
@@ -541,6 +601,15 @@ onMounted(() => {
 
           <template #status="{ row }">
             <el-tag
+              v-if="row.deployMode === 'WebDirectory'"
+              type="primary"
+              effect="light"
+              size="small"
+            >
+              目录发布
+            </el-tag>
+            <el-tag
+              v-else
               :type="statusConfig[row.lastKnownStatus as ServiceStatus]?.type ?? 'info'"
               size="small"
             >
@@ -563,72 +632,79 @@ onMounted(() => {
 
           <template #operation="{ row }">
             <div class="flex flex-wrap items-center gap-1">
-              <el-button
-                link
-                type="primary"
-                size="small"
-                :loading="rowActionLoading[row.id]"
-                :disabled="!nssmInfo?.isAvailable"
-                @click="handleInstall(row)"
-              >
-                安装
-              </el-button>
-              <el-button
-                link
-                type="success"
-                size="small"
-                :loading="rowActionLoading[row.id]"
-                :disabled="!nssmInfo?.isAvailable"
-                @click="handleStart(row)"
-              >
-                启动
-              </el-button>
-              <el-button
-                link
-                type="warning"
-                size="small"
-                :loading="rowActionLoading[row.id]"
-                :disabled="!nssmInfo?.isAvailable"
-                @click="handleStop(row)"
-              >
-                停止
-              </el-button>
-              <el-button
-                link
-                type="primary"
-                size="small"
-                :loading="rowActionLoading[row.id]"
-                :disabled="!nssmInfo?.isAvailable"
-                @click="handleRestart(row)"
-              >
-                重启
-              </el-button>
-              <el-button
-                link
-                type="danger"
-                size="small"
-                :loading="rowActionLoading[row.id]"
-                :disabled="!nssmInfo?.isAvailable"
-                @click="handleUninstall(row)"
-              >
-                卸载
-              </el-button>
-              <el-button
-                link
-                type="info"
-                size="small"
-                :loading="rowActionLoading[row.id]"
-                @click="handleRefreshStatus(row)"
-              >
-                刷新状态
-              </el-button>
+              <template v-if="row.deployMode !== 'WebDirectory'">
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :loading="rowActionLoading[row.id]"
+                  :disabled="!canInstall(row)"
+                  :title="isServiceInstalled(row) ? '服务已安装' : '注册为 Windows 服务'"
+                  @click="handleInstall(row)"
+                >
+                  安装
+                </el-button>
+                <el-button
+                  link
+                  type="success"
+                  size="small"
+                  :loading="rowActionLoading[row.id]"
+                  :disabled="!canStart(row)"
+                  :title="canStart(row) ? '启动服务' : '仅已安装且已停止/暂停的服务可启动'"
+                  @click="handleStart(row)"
+                >
+                  启动
+                </el-button>
+                <el-button
+                  link
+                  type="warning"
+                  size="small"
+                  :loading="rowActionLoading[row.id]"
+                  :disabled="!canStop(row)"
+                  :title="canStop(row) ? '停止服务' : '仅运行中或已暂停的服务可停止'"
+                  @click="handleStop(row)"
+                >
+                  停止
+                </el-button>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :loading="rowActionLoading[row.id]"
+                  :disabled="!canRestart(row)"
+                  :title="canRestart(row) ? '重启服务' : '仅运行中或已暂停的服务可重启'"
+                  @click="handleRestart(row)"
+                >
+                  重启
+                </el-button>
+                <el-button
+                  link
+                  type="danger"
+                  size="small"
+                  :loading="rowActionLoading[row.id]"
+                  :disabled="!canUninstall(row)"
+                  :title="canUninstall(row) ? '卸载 Windows 服务' : '仅已安装的服务可卸载'"
+                  @click="handleUninstall(row)"
+                >
+                  卸载
+                </el-button>
+                <el-button
+                  link
+                  type="info"
+                  size="small"
+                  :loading="rowActionLoading[row.id]"
+                  @click="handleRefreshStatus(row)"
+                >
+                  刷新状态
+                </el-button>
+              </template>
               <el-button
                 link
                 type="primary"
                 size="small"
                 @click="openConfigDrawer(row)"
               >
-                配置管理
+                {{ row.deployMode === "WebDirectory" ? "目录文件" : "配置管理" }}
               </el-button>
               <el-button
                 link
@@ -636,7 +712,7 @@ onMounted(() => {
                 size="small"
                 @click="openUpgradeDrawer(row)"
               >
-                升级
+                {{ row.deployMode === "WebDirectory" ? "发布" : "升级" }}
               </el-button>
               <el-button
                 link
@@ -647,6 +723,7 @@ onMounted(() => {
                 备份回滚
               </el-button>
               <el-button
+                v-if="row.deployMode !== 'WebDirectory'"
                 link
                 type="primary"
                 size="small"
@@ -667,6 +744,8 @@ onMounted(() => {
                 type="danger"
                 size="small"
                 :loading="rowActionLoading[row.id]"
+                :disabled="!canDelete(row)"
+                :title="canDelete(row) ? '删除托管记录' : '请先卸载 Windows 服务后再删除记录'"
                 @click="handleDelete(row)"
               >
                 删除
@@ -689,6 +768,7 @@ onMounted(() => {
       v-model:visible="upgradeDrawerVisible"
       :service="upgradeTarget"
       @completed="onSearch"
+      @preserve-updated="onSearch"
     />
 
     <!-- 历史备份回滚抽屉 -->
