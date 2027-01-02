@@ -26,7 +26,7 @@ import "./assets/iconfont/iconfont.js";
 import "./assets/iconfont/iconfont.css";
 
 const app = createApp(App);
-app.config.devtools = true; // Vue 3 需要显式启用
+(app.config as unknown as { devtools?: boolean }).devtools = true; // Vue 3 需要显式启用
 // 自定义指令
 import * as directives from "@/directives";
 Object.keys(directives).forEach(key => {

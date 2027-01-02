@@ -1,9 +1,10 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Volo.Abp;
 using Volo.Abp.Application.Services;
 using Volo.Abp.Uow;
+using Volo.Abp.Users;
 using Yi.Abp.Application.Contracts.Dtos.Keeper;
 using Yi.Abp.Application.Contracts.IServices;
 using Yi.Abp.Domain.Entities;
@@ -11,6 +12,9 @@ using Yi.Abp.Domain.Managers;
 using Yi.Abp.Domain.Shared.Consts;
 using Yi.Abp.Domain.Shared.Enums;
 using Yi.Framework.Rbac.Domain.Authorization;
+using Yi.Framework.Rbac.Domain.Entities;
+using Yi.Framework.Rbac.Domain.Shared.Consts;
+using Yi.Framework.Rbac.Domain.Shared.Options;
 using Yi.Framework.SqlSugarCore.Abstractions;
 
 namespace Yi.Abp.Application.Services
@@ -22,6 +26,10 @@ namespace Yi.Abp.Application.Services
     [Route("api/app/service-monitor")]
     public class ServiceMonitorAppService : ApplicationService, IServiceMonitorAppService
     {
+        public const string DefaultAdminPasswordFallback = "123456";
+        public const string DefaultAdminPasswordWarningMessage =
+            "检测到管理员账号仍在使用默认初始密码，存在安全风险，请立即修改密码。";
+
         private readonly ISqlSugarRepository<ManagedServiceEntity, Guid> _serviceRepository;
         private readonly IServiceMonitorStore _monitorStore;
         private readonly IServiceMonitorPoller _monitorPoller;
@@ -30,8 +38,10 @@ namespace Yi.Abp.Application.Services
         private readonly IAppHealthProbe _appHealthProbe;
         private readonly IRetentionCleanupManager _retentionCleanupManager;
         private readonly IUnitOfWorkManager? _unitOfWorkManager;
+        private readonly ISqlSugarRepository<UserAggregateRoot>? _userRepository;
+        private readonly RbacOptions _rbacOptions;
+        private readonly ICurrentUser? _currentUser;
 
-        [ActivatorUtilitiesConstructor]
         public ServiceMonitorAppService(
             ISqlSugarRepository<ManagedServiceEntity, Guid> serviceRepository,
             IServiceMonitorStore monitorStore,
@@ -40,7 +50,10 @@ namespace Yi.Abp.Application.Services
             INssmExecutor nssmExecutor,
             IAppHealthProbe appHealthProbe,
             IRetentionCleanupManager retentionCleanupManager,
-            IUnitOfWorkManager unitOfWorkManager)
+            IUnitOfWorkManager unitOfWorkManager,
+            ISqlSugarRepository<UserAggregateRoot> userRepository,
+            IOptions<RbacOptions> rbacOptions,
+            ICurrentUser currentUser)
         {
             _serviceRepository = serviceRepository;
             _monitorStore = monitorStore;
@@ -50,6 +63,9 @@ namespace Yi.Abp.Application.Services
             _appHealthProbe = appHealthProbe;
             _retentionCleanupManager = retentionCleanupManager;
             _unitOfWorkManager = unitOfWorkManager;
+            _userRepository = userRepository;
+            _rbacOptions = rbacOptions?.Value ?? new RbacOptions();
+            _currentUser = currentUser;
         }
 
         internal ServiceMonitorAppService(
@@ -59,7 +75,10 @@ namespace Yi.Abp.Application.Services
             IServiceLogReader logReader,
             INssmExecutor nssmExecutor,
             IAppHealthProbe appHealthProbe,
-            IRetentionCleanupManager retentionCleanupManager)
+            IRetentionCleanupManager retentionCleanupManager,
+            ISqlSugarRepository<UserAggregateRoot>? userRepository = null,
+            IOptions<RbacOptions>? rbacOptions = null,
+            ICurrentUser? currentUser = null)
         {
             _serviceRepository = serviceRepository;
             _monitorStore = monitorStore;
@@ -69,6 +88,9 @@ namespace Yi.Abp.Application.Services
             _appHealthProbe = appHealthProbe;
             _retentionCleanupManager = retentionCleanupManager;
             _unitOfWorkManager = null;
+            _userRepository = userRepository;
+            _rbacOptions = rbacOptions?.Value ?? new RbacOptions();
+            _currentUser = currentUser;
         }
 
         [HttpGet("overview")]
@@ -266,6 +288,52 @@ namespace Yi.Abp.Application.Services
         {
             var summary = await _retentionCleanupManager.RunCleanupAsync(cancellationToken, failIfBusy: true);
             return MapRetentionRunDto(summary);
+        }
+
+        [HttpGet("security-status")]
+        public async Task<SecurityStatusDto> GetSecurityStatusAsync()
+        {
+            var currentUserName = _currentUser?.UserName?.Trim();
+            var isAdminUser = string.Equals(currentUserName, UserConst.Admin, StringComparison.OrdinalIgnoreCase)
+                              || (_currentUser?.IsInRole(UserConst.AdminRolesCode) ?? false)
+                              || (_currentUser?.Roles?.Any(r =>
+                                  string.Equals(r, UserConst.AdminRolesCode, StringComparison.OrdinalIgnoreCase)) ?? false);
+
+            if (!isAdminUser || _userRepository == null)
+            {
+                return new SecurityStatusDto
+                {
+                    IsUsingDefaultAdminPassword = false,
+                    CheckedUserName = currentUserName ?? string.Empty,
+                    Message = null
+                };
+            }
+
+            var defaultPassword = string.IsNullOrEmpty(_rbacOptions.AdminPassword)
+                ? DefaultAdminPasswordFallback
+                : _rbacOptions.AdminPassword;
+
+            var adminUser = await _userRepository._DbQueryable
+                .Where(x => !x.IsDeleted && x.UserName == UserConst.Admin)
+                .FirstAsync();
+
+            if (adminUser == null || string.IsNullOrEmpty(adminUser.EncryPassword?.Salt))
+            {
+                return new SecurityStatusDto
+                {
+                    IsUsingDefaultAdminPassword = false,
+                    CheckedUserName = UserConst.Admin,
+                    Message = null
+                };
+            }
+
+            var isUsingDefault = adminUser.JudgePassword(defaultPassword);
+            return new SecurityStatusDto
+            {
+                IsUsingDefaultAdminPassword = isUsingDefault,
+                CheckedUserName = adminUser.UserName,
+                Message = isUsingDefault ? DefaultAdminPasswordWarningMessage : null
+            };
         }
 
         private async Task<ManagedServiceEntity> GetRequiredServiceInShortUowAsync(Guid serviceId)

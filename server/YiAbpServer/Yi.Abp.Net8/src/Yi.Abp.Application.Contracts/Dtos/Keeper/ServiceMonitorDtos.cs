@@ -183,4 +183,13 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public DateTime? LastModifiedTime { get; set; }
     }
+
+    public class SecurityStatusDto
+    {
+        public bool IsUsingDefaultAdminPassword { get; set; }
+
+        public string CheckedUserName { get; set; } = string.Empty;
+
+        public string? Message { get; set; }
+    }
 }

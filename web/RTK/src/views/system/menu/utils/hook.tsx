@@ -19,7 +19,11 @@ import { cloneDeep, isAllEmpty, deviceDetection } from "@pureadmin/utils";
 import { menuTypeOptions } from "@/views/system/menu/utils/enums";
 
 export function useMenu() {
-  const form = reactive({
+  const form = reactive<{
+    menuName: string;
+    menuSource: string;
+    creationTime?: string[];
+  }>({
     menuName: "",
     menuSource: "Pure"
   });

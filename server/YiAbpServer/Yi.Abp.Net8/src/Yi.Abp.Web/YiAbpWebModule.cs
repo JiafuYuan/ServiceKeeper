@@ -3,6 +3,7 @@ using Hangfire.MemoryStorage;
 using Hangfire.Redis.StackExchange;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Cors;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
@@ -91,6 +92,17 @@ namespace Yi.Abp.Web
 
             // 注册系统代码页编码（用于解析 Windows 中文环境下 NSSM 及系统命令行输出）
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+            // 配置持久化 DataProtection 密钥环（Windows 下使用 LocalMachine DPAPI 保护静态密钥，用于加密通知渠道凭据）
+            var keysDir = Path.Combine(AppContext.BaseDirectory, "data", "keys");
+            Directory.CreateDirectory(keysDir);
+            var dpBuilder = context.Services.AddDataProtection()
+                .SetApplicationName("ServiceKeeper")
+                .PersistKeysToFileSystem(new DirectoryInfo(keysDir));
+            if (OperatingSystem.IsWindows())
+            {
+                dpBuilder.ProtectKeysWithDpapi(protectToLocalMachine: true);
+            }
 
             Configure<ServiceKeeperOptions>(configuration.GetSection(ServiceKeeperOptions.SectionName));
 

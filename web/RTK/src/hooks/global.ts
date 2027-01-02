@@ -225,9 +225,14 @@ export function useFormatImageSize(fileSize: number) {
 export function useDocumentClipboard(event: ClipboardEvent) {
   return new Promise((resolve, reject) => {
     const files = [];
-    // @ts-expect-error
-    const clipboardData: DataTransfer =
-      event.clipboardData || window.clipboardData;
+    const clipboardData: DataTransfer | null =
+      event.clipboardData ||
+      ((window as Window & { clipboardData?: DataTransfer }).clipboardData ??
+        null);
+    if (!clipboardData) {
+      resolve(files);
+      return;
+    }
     const items: DataTransferItemList = clipboardData.items;
 
     // 搜索剪切板items

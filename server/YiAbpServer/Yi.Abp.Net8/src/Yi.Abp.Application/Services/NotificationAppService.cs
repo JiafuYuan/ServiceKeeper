@@ -38,6 +38,7 @@ namespace Yi.Abp.Application.Services
         private readonly ISqlSugarRepository<NotificationChannelEntity, Guid> _channelRepository;
         private readonly ISqlSugarRepository<NotificationRecordEntity, Guid> _recordRepository;
         private readonly IAlertDispatcher _alertDispatcher;
+        private readonly INotificationSecretProtector _secretProtector;
         private readonly IGuidGenerator _guidGenerator;
         private readonly ICurrentUser _currentUser;
 
@@ -45,12 +46,14 @@ namespace Yi.Abp.Application.Services
             ISqlSugarRepository<NotificationChannelEntity, Guid> channelRepository,
             ISqlSugarRepository<NotificationRecordEntity, Guid> recordRepository,
             IAlertDispatcher alertDispatcher,
+            INotificationSecretProtector secretProtector,
             IGuidGenerator guidGenerator,
             ICurrentUser currentUser)
         {
             _channelRepository = channelRepository;
             _recordRepository = recordRepository;
             _alertDispatcher = alertDispatcher;
+            _secretProtector = secretProtector;
             _guidGenerator = guidGenerator;
             _currentUser = currentUser;
         }
@@ -83,7 +86,8 @@ namespace Yi.Abp.Application.Services
 
             var normalizedConfigJson = NotificationConfigSanitizer.MergeAndValidateConfigJson(
                 input.ChannelType,
-                input.ConfigJson);
+                input.ConfigJson,
+                secretProtector: _secretProtector);
             var subscribedEventsJson = NormalizeSubscribedEventsJson(input.SubscribedEvents, input.SubscribedEventsJson);
 
             var now = DateTime.Now;
@@ -117,7 +121,8 @@ namespace Yi.Abp.Application.Services
                 input.ChannelType,
                 input.ConfigJson,
                 existingChannelType: entity.ChannelType,
-                existingConfigJson: entity.ConfigJson);
+                existingConfigJson: entity.ConfigJson,
+                secretProtector: _secretProtector);
             var subscribedEventsJson = NormalizeSubscribedEventsJson(input.SubscribedEvents, input.SubscribedEventsJson);
 
             entity.Name = input.Name.Trim();

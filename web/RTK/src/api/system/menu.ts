@@ -38,7 +38,7 @@ export const importMenu = data => {
 
 /** 导出菜单 */
 export const getExportList = query => {
-  return http.request<ResultList>("get", "/menu/getMenusToExcel", {
+  return http.request<Result>("get", "/menu/getMenusToExcel", {
     params: query
   });
 };

@@ -94,14 +94,24 @@ namespace Yi.Abp.Domain.Managers
     public class SmtpNotificationChannel : INotificationChannel, ITransientDependency
     {
         private readonly ISmtpClientTransport _transport;
+        private readonly INotificationSecretProtector _secretProtector;
         private readonly ILogger<SmtpNotificationChannel> _logger;
 
         public SmtpNotificationChannel(
             ISmtpClientTransport transport,
+            INotificationSecretProtector secretProtector,
             ILogger<SmtpNotificationChannel> logger)
         {
             _transport = transport;
+            _secretProtector = secretProtector;
             _logger = logger;
+        }
+
+        internal SmtpNotificationChannel(
+            ISmtpClientTransport transport,
+            ILogger<SmtpNotificationChannel> logger)
+            : this(transport, PassThroughNotificationSecretProtector.Instance, logger)
+        {
         }
 
         public bool CanHandle(NotificationChannelTypeEnum channelType)
@@ -114,10 +124,17 @@ namespace Yi.Abp.Domain.Managers
         {
             var sw = Stopwatch.StartNew();
             string? secretPassword = null;
+            string? rawStoredPassword = null;
 
             try
             {
                 var config = NotificationConfigSanitizer.ParseAndValidateSmtpConfig(channel.ConfigJson);
+                rawStoredPassword = config.Password;
+                if (!string.IsNullOrEmpty(config.Password))
+                {
+                    config.Password = _secretProtector.Unprotect(config.Password);
+                }
+
                 secretPassword = config.Password;
 
                 var fromAddress = NotificationConfigSanitizer.ParseSingleMailbox(config.FromAddress, "发件人邮箱");
@@ -172,7 +189,8 @@ namespace Yi.Abp.Domain.Managers
                 sw.Stop();
                 var safeError = NotificationConfigSanitizer.RedactErrorMessage(
                     $"SMTP 发送失败：{ex.Message}",
-                    secretPassword);
+                    secretPassword,
+                    rawStoredPassword);
                 _logger.LogWarning("SMTP 渠道 {ChannelName} 发送失败：{Error}", channel.Name, safeError);
 
                 return new NotificationSendResult

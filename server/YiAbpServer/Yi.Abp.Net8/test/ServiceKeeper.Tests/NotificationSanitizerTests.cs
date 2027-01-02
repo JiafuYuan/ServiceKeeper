@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Data.Sqlite;
 using SqlSugar;
 using Volo.Abp.Data;
@@ -26,6 +27,7 @@ public class NotificationSanitizerTests : IDisposable
     private readonly SqlSugarClient _db;
     private readonly ISqlSugarRepository<NotificationChannelEntity, Guid> _channelRepo;
     private readonly ISqlSugarRepository<NotificationRecordEntity, Guid> _recordRepo;
+    private readonly INotificationSecretProtector _secretProtector;
     private readonly NotificationAppService _appService;
 
     public NotificationSanitizerTests()
@@ -75,10 +77,12 @@ public class NotificationSanitizerTests : IDisposable
         _channelRepo = new SqlSugarRepository<NotificationChannelEntity, Guid>(provider);
         _recordRepo = new SqlSugarRepository<NotificationRecordEntity, Guid>(provider);
 
+        _secretProtector = new DataProtectionNotificationSecretProtector(new EphemeralDataProtectionProvider());
         _appService = new NotificationAppService(
             _channelRepo,
             _recordRepo,
             new StubAlertDispatcher(),
+            _secretProtector,
             new SimpleGuidGenerator(),
             new StubCurrentUser());
     }
@@ -122,9 +126,12 @@ public class NotificationSanitizerTests : IDisposable
         var dtoCfg = JsonSerializer.Deserialize<SmtpChannelConfig>(created.ConfigJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
         Assert.Equal(NotificationConfigSanitizer.SecretMask, dtoCfg.Password);
 
-        // 数据库内保存真实明文密码
+        // 数据库内保存加密密文（不含明文），解密后还原真实密码
         var rawRow1 = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
-        Assert.Contains("initial-smtp-secret", rawRow1.ConfigJson);
+        Assert.DoesNotContain("initial-smtp-secret", rawRow1.ConfigJson);
+        var storedCfg1 = JsonSerializer.Deserialize<SmtpChannelConfig>(rawRow1.ConfigJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(_secretProtector.IsProtected(storedCfg1.Password));
+        Assert.Equal("initial-smtp-secret", _secretProtector.Unprotect(storedCfg1.Password!));
 
         // 编辑时传 ****** -> 保留原密钥
         await _appService.UpdateChannelAsync(created.Id, new NotificationChannelCreateUpdateInput
@@ -145,7 +152,8 @@ public class NotificationSanitizerTests : IDisposable
             })
         });
         var rawRow2 = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
-        Assert.Contains("initial-smtp-secret", rawRow2.ConfigJson);
+        var storedCfg2 = JsonSerializer.Deserialize<SmtpChannelConfig>(rawRow2.ConfigJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.Equal("initial-smtp-secret", _secretProtector.Unprotect(storedCfg2.Password!));
 
         // 编辑时传空串 -> 同样保留原密钥
         await _appService.UpdateChannelAsync(created.Id, new NotificationChannelCreateUpdateInput
@@ -166,9 +174,10 @@ public class NotificationSanitizerTests : IDisposable
             })
         });
         var rawRow3 = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
-        Assert.Contains("initial-smtp-secret", rawRow3.ConfigJson);
+        var storedCfg3 = JsonSerializer.Deserialize<SmtpChannelConfig>(rawRow3.ConfigJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.Equal("initial-smtp-secret", _secretProtector.Unprotect(storedCfg3.Password!));
 
-        // 编辑时传新密码 -> 正确更新为新密码
+        // 编辑时传新密码 -> 正确更新为新密码（加密落库）
         await _appService.UpdateChannelAsync(created.Id, new NotificationChannelCreateUpdateInput
         {
             Name = "SMTP 渠道(新密钥)",
@@ -187,8 +196,11 @@ public class NotificationSanitizerTests : IDisposable
             })
         });
         var rawRow4 = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
-        Assert.Contains("rotated-smtp-secret-v2", rawRow4.ConfigJson);
+        Assert.DoesNotContain("rotated-smtp-secret-v2", rawRow4.ConfigJson);
         Assert.DoesNotContain("initial-smtp-secret", rawRow4.ConfigJson);
+        var storedCfg4 = JsonSerializer.Deserialize<SmtpChannelConfig>(rawRow4.ConfigJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(_secretProtector.IsProtected(storedCfg4.Password));
+        Assert.Equal("rotated-smtp-secret-v2", _secretProtector.Unprotect(storedCfg4.Password!));
     }
 
     [Fact]
@@ -223,7 +235,12 @@ public class NotificationSanitizerTests : IDisposable
         });
 
         var feishuDb = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == feishu.Id);
-        Assert.Contains("feishu-orig-secret", feishuDb.ConfigJson);
+        Assert.DoesNotContain("feishu-orig-secret", feishuDb.ConfigJson);
+        var feishuDbCfg = JsonSerializer.Deserialize<ImWebhookChannelConfig>(
+            feishuDb.ConfigJson,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(_secretProtector.IsProtected(feishuDbCfg.Secret));
+        Assert.Equal("feishu-orig-secret", _secretProtector.Unprotect(feishuDbCfg.Secret!));
 
         // 2. 自定义 Webhook 敏感 Headers（大小写不敏感）脱敏、保留与更新
         var custom = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
@@ -275,10 +292,13 @@ public class NotificationSanitizerTests : IDisposable
         var customDbCfg = JsonSerializer.Deserialize<CustomWebhookChannelConfig>(
             customDb.ConfigJson,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
-        Assert.Equal("Bearer orig-auth-token", customDbCfg.Headers!["Authorization"]);
-        Assert.Equal("orig-api-key", customDbCfg.Headers!["X-Api-Key"]);
-        Assert.Equal("new-secret-v2", customDbCfg.Headers!["X-Custom-Secret"]);
-        Assert.Equal("staging", customDbCfg.Headers!["X-Service-Env"]);
+        Assert.True(_secretProtector.IsProtected(customDbCfg.Headers!["Authorization"]));
+        Assert.True(_secretProtector.IsProtected(customDbCfg.Headers["X-Api-Key"]));
+        Assert.True(_secretProtector.IsProtected(customDbCfg.Headers["X-Custom-Secret"]));
+        Assert.Equal("Bearer orig-auth-token", _secretProtector.Unprotect(customDbCfg.Headers["Authorization"]));
+        Assert.Equal("orig-api-key", _secretProtector.Unprotect(customDbCfg.Headers["X-Api-Key"]));
+        Assert.Equal("new-secret-v2", _secretProtector.Unprotect(customDbCfg.Headers["X-Custom-Secret"]));
+        Assert.Equal("staging", customDbCfg.Headers["X-Service-Env"]);
     }
 
     [Fact]

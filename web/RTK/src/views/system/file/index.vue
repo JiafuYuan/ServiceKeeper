@@ -61,6 +61,7 @@ const {
   handleDownload,
   transformI18n,
   handleSortChange,
+  handleSelectionChange,
   handleSizeChange,
   handleCurrentChange
 } = useFile(treeRef);
