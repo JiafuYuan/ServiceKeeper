@@ -311,8 +311,16 @@ namespace Yi.Abp.Web
             {
                 AllowAutoRedirect = false
             });
+            context.Services.AddHttpClient(AppHealthProbeConsts.ClientName, client =>
+            {
+                client.MaxResponseContentBufferSize = AppHealthProbeConsts.MaxResponseContentBufferSize;
+            }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+            {
+                AllowAutoRedirect = false
+            });
             context.Services.AddHostedService<ServiceMonitorHostedService>();
             context.Services.AddHostedService<NotificationDispatchHostedService>();
+            context.Services.AddHostedService<RetentionCleanupHostedService>();
             context.Services.AddHostedService(sp => sp.GetRequiredService<UpgradeBackgroundRunner>());
             service.AddHealthChecks();
 

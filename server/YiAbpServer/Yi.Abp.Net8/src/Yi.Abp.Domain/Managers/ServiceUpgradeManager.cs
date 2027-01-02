@@ -131,6 +131,7 @@ namespace Yi.Abp.Domain.Managers
         private readonly IUnitOfWorkManager? _unitOfWorkManager;
         private readonly IServiceMonitorStore? _monitorStore;
         private readonly IServiceUpgradeLockRegistry _lockRegistry;
+        private readonly IAppHealthProbe? _appHealthProbe;
         private readonly TimeSpan _healthCheckPollInterval;
         private readonly TimeSpan _fileRetryDelay;
         private readonly TimeSpan? _cleanupTimeoutOverride;
@@ -152,7 +153,8 @@ namespace Yi.Abp.Domain.Managers
             ILogger<ServiceUpgradeManager> logger,
             IUnitOfWorkManager unitOfWorkManager,
             IServiceMonitorStore monitorStore,
-            IServiceUpgradeLockRegistry lockRegistry)
+            IServiceUpgradeLockRegistry lockRegistry,
+            IAppHealthProbe appHealthProbe)
             : this(
                 serviceRepository,
                 upgradeLogRepository,
@@ -172,7 +174,8 @@ namespace Yi.Abp.Domain.Managers
                 unitOfWorkManager,
                 monitorStore,
                 null,
-                lockRegistry)
+                lockRegistry,
+                appHealthProbe)
         {
         }
 
@@ -195,7 +198,8 @@ namespace Yi.Abp.Domain.Managers
             IUnitOfWorkManager? unitOfWorkManager = null,
             IServiceMonitorStore? monitorStore = null,
             TimeSpan? cleanupTimeoutOverride = null,
-            IServiceUpgradeLockRegistry? lockRegistry = null)
+            IServiceUpgradeLockRegistry? lockRegistry = null,
+            IAppHealthProbe? appHealthProbe = null)
         {
             _serviceRepository = serviceRepository;
             _upgradeLogRepository = upgradeLogRepository;
@@ -213,6 +217,7 @@ namespace Yi.Abp.Domain.Managers
             _unitOfWorkManager = unitOfWorkManager;
             _monitorStore = monitorStore;
             _lockRegistry = lockRegistry ?? new ServiceUpgradeLockRegistry();
+            _appHealthProbe = appHealthProbe;
             _healthCheckPollInterval = healthCheckPollInterval.HasValue && healthCheckPollInterval.Value > TimeSpan.Zero
                 ? healthCheckPollInterval.Value
                 : DefaultHealthCheckPollInterval;
@@ -350,7 +355,7 @@ namespace Yi.Abp.Domain.Managers
                         return $"{modeNote}已清理旧文件 {deploySummary.DeletedFiles} 个、部署新文件 {deploySummary.CopiedFiles} 个、保留现网文件并另存 .new {deploySummary.PreservedSavedAsNew} 个、补建缺失保留文件 {deploySummary.CreatedMissingPreserved} 个。";
                     });
 
-                    // 阶段 5 & 6：Starting / HealthChecking - 仅 Windows 服务模式执行
+                    // 阶段 5 & 6：Starting / HealthChecking
                     if (!isWebDirectory)
                     {
                         await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
@@ -371,6 +376,14 @@ namespace Yi.Abp.Domain.Managers
                         {
                             var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
                             livePid = healthResult.LivePid;
+                            return healthResult.Message;
+                        });
+                    }
+                    else if (service.HealthCheckType != HealthCheckTypeEnum.None)
+                    {
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "应用级健康检查观察", async () =>
+                        {
+                            var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
                             return healthResult.Message;
                         });
                     }
@@ -424,12 +437,17 @@ namespace Yi.Abp.Domain.Managers
 
                             try
                             {
+                                var rollbackFinalStatus = isWebDirectory ? ServiceStatusEnum.Unknown : ServiceStatusEnum.Running;
                                 await UpdateServiceMetadataAfterAutoRollbackAsync(
                                     service,
+                                    rollbackFinalStatus,
                                     autoRollbackResult.LivePid,
                                     now,
                                     request.OperatorId);
-                                SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, autoRollbackResult.LivePid, now);
+                                if (!isWebDirectory)
+                                {
+                                    SyncMonitorStoreSnapshot(service, ServiceStatusEnum.Running, autoRollbackResult.LivePid, now);
+                                }
                             }
                             catch (Exception metaEx)
                             {
@@ -683,7 +701,7 @@ namespace Yi.Abp.Domain.Managers
                         return $"已清理文件 {deploySummary.DeletedFiles} 个、还原文件 {deploySummary.CopiedFiles} 个{preserveNote}。";
                     });
 
-                    // 4 & 5. 启动服务与健康观察（仅 Windows 服务模式执行）
+                    // 4 & 5. 启动服务与健康观察
                     if (!isWebDirectory)
                     {
                         await RunStepAsync(log, steps, UpgradeStatusEnum.Starting, "启动 Windows 服务", async () =>
@@ -704,6 +722,14 @@ namespace Yi.Abp.Domain.Managers
                         {
                             var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
                             livePid = healthResult.LivePid;
+                            return healthResult.Message;
+                        });
+                    }
+                    else if (service.HealthCheckType != HealthCheckTypeEnum.None)
+                    {
+                        await RunStepAsync(log, steps, UpgradeStatusEnum.HealthChecking, "回滚后应用级健康检查观察", async () =>
+                        {
+                            var healthResult = await VerifyServiceHealthyAsync(service, cancellationToken);
                             return healthResult.Message;
                         });
                     }
@@ -1101,50 +1127,90 @@ namespace Yi.Abp.Domain.Managers
             ManagedServiceEntity service,
             CancellationToken cancellationToken)
         {
+            var isWebDirectory = service.DeployMode == ServiceDeployModeEnum.WebDirectory;
+            var appProbeEnabled = service.HealthCheckType != HealthCheckTypeEnum.None && _appHealthProbe != null;
             var window = TimeSpan.FromSeconds(Math.Max(0, service.HealthCheckSeconds));
             var sw = Stopwatch.StartNew();
             var pollCount = 0;
             int? latestPid = null;
+            var anyAppProbeSucceeded = false;
+            AppHealthProbeResult? lastAppProbe = null;
 
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 pollCount++;
 
-                var statusResult = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
-                if (statusResult.Status != ServiceStatusEnum.Running)
+                if (!isWebDirectory)
                 {
-                    throw new InvalidOperationException(
-                        $"健康检查失败（第 {pollCount} 次轮询，耗时 {sw.ElapsedMilliseconds}ms）：服务状态异常变为 {statusResult.Status}（{statusResult.Message}）。");
-                }
-
-                var snapshot = _processInspector.Inspect(service.ServiceName);
-                if (snapshot.IsFound)
-                {
-                    if (snapshot.ScmStatus.HasValue && snapshot.ScmStatus.Value != ServiceStatusEnum.Running)
+                    var statusResult = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);
+                    if (statusResult.Status != ServiceStatusEnum.Running)
                     {
                         throw new InvalidOperationException(
-                            $"健康检查失败（第 {pollCount} 次轮询）：Windows SCM 状态为 {snapshot.ScmStatus.Value}。");
+                            $"健康检查失败（第 {pollCount} 次轮询，耗时 {sw.ElapsedMilliseconds}ms）：服务状态异常变为 {statusResult.Status}（{statusResult.Message}）。");
                     }
 
-                    if (snapshot.Pid is > 0)
+                    var snapshot = _processInspector.Inspect(service.ServiceName);
+                    if (snapshot.IsFound)
                     {
-                        if (!snapshot.IsProcessAlive)
+                        if (snapshot.ScmStatus.HasValue && snapshot.ScmStatus.Value != ServiceStatusEnum.Running)
                         {
                             throw new InvalidOperationException(
-                                $"健康检查失败（第 {pollCount} 次轮询）：服务进程 PID={snapshot.Pid} 已退出。");
+                                $"健康检查失败（第 {pollCount} 次轮询）：Windows SCM 状态为 {snapshot.ScmStatus.Value}。");
                         }
 
-                        latestPid = snapshot.Pid;
+                        if (snapshot.Pid is > 0)
+                        {
+                            if (!snapshot.IsProcessAlive)
+                            {
+                                throw new InvalidOperationException(
+                                    $"健康检查失败（第 {pollCount} 次轮询）：服务进程 PID={snapshot.Pid} 已退出。");
+                            }
+
+                            latestPid = snapshot.Pid;
+                        }
+                    }
+                }
+
+                if (appProbeEnabled)
+                {
+                    lastAppProbe = await _appHealthProbe!.ProbeAsync(service, cancellationToken);
+                    if (lastAppProbe.IsHealthy)
+                    {
+                        anyAppProbeSucceeded = true;
+                        if (isWebDirectory)
+                        {
+                            sw.Stop();
+                            return (
+                                null,
+                                $"Web 目录发布应用级健康检查通过（第 {pollCount} 次探活）：{lastAppProbe.Message}。");
+                        }
                     }
                 }
 
                 if (sw.Elapsed >= window)
                 {
                     sw.Stop();
+                    if (appProbeEnabled && (!anyAppProbeSucceeded || lastAppProbe == null || !lastAppProbe.IsHealthy))
+                    {
+                        throw new InvalidOperationException(
+                            $"应用级健康检查失败（观察窗口 {window.TotalSeconds:F0}s 结束，共探活 {pollCount} 次）：{lastAppProbe?.Message ?? "探活未通过"}。");
+                    }
+
+                    if (isWebDirectory)
+                    {
+                        return (
+                            null,
+                            $"Web 目录发布健康观察期（{window.TotalSeconds:F0}s）完成（共探活 {pollCount} 次）。");
+                    }
+
+                    var appHealthSuffix = appProbeEnabled && lastAppProbe != null
+                        ? $"；应用级探活通过（{lastAppProbe.Message}）"
+                        : string.Empty;
+
                     return (
                         latestPid,
-                        $"健康观察期（{window.TotalSeconds:F0}s）通过，累计轮询 {pollCount} 次均保持 Running{(latestPid.HasValue ? $"（PID={latestPid}）" : string.Empty)}。");
+                        $"健康观察期（{window.TotalSeconds:F0}s）通过，累计轮询 {pollCount} 次均保持 Running{(latestPid.HasValue ? $"（PID={latestPid}）" : string.Empty)}{appHealthSuffix}。");
                 }
 
                 var remaining = window - sw.Elapsed;
@@ -1465,11 +1531,12 @@ namespace Yi.Abp.Domain.Managers
 
         private Task UpdateServiceMetadataAfterAutoRollbackAsync(
             ManagedServiceEntity service,
+            ServiceStatusEnum status,
             int? livePid,
             DateTime now,
             Guid? operatorId)
         {
-            service.LastKnownStatus = ServiceStatusEnum.Running;
+            service.LastKnownStatus = status;
             service.LastStartTime = now;
             service.LastCheckTime = now;
             if (livePid.HasValue)
@@ -1484,7 +1551,7 @@ namespace Yi.Abp.Domain.Managers
             {
                 var db = await _serviceRepository.GetDbContextAsync();
                 var updateable = db.Updateable<ManagedServiceEntity>()
-                    .SetColumns(x => x.LastKnownStatus == ServiceStatusEnum.Running)
+                    .SetColumns(x => x.LastKnownStatus == status)
                     .SetColumns(x => x.LastStartTime == now)
                     .SetColumns(x => x.LastCheckTime == now)
                     .SetColumns(x => x.LastModificationTime == now)
@@ -1534,6 +1601,7 @@ namespace Yi.Abp.Domain.Managers
                     ServiceId = service.Id,
                     ServiceName = service.ServiceName,
                     DisplayName = existing?.DisplayName ?? service.DisplayName,
+                    DeployMode = service.DeployMode,
                     MonitorEnabled = existing?.MonitorEnabled ?? service.MonitorEnabled,
                     Status = status,
                     PreviousStatus = statusChanged ? previousStatus : existing?.PreviousStatus,
@@ -1544,7 +1612,12 @@ namespace Yi.Abp.Domain.Managers
                     LastCheckTime = now,
                     LastStatusChangedTime = statusChanged ? now : existing?.LastStatusChangedTime,
                     LastError = lastError,
-                    MonitorHeartbeatTime = existing?.MonitorHeartbeatTime
+                    MonitorHeartbeatTime = existing?.MonitorHeartbeatTime,
+                    HealthCheckType = service.HealthCheckType,
+                    AppHealthStatus = existing?.AppHealthStatus ?? AppHealthProbeConsts.StatusNotConfigured,
+                    AppHealthLatencyMs = existing?.AppHealthLatencyMs,
+                    AppHealthMessage = existing?.AppHealthMessage,
+                    AppHealthCheckedAt = existing?.AppHealthCheckedAt
                 });
             }
             catch (Exception ex)

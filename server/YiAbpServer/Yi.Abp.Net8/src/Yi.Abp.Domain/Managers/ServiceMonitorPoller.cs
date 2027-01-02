@@ -53,6 +53,7 @@ namespace Yi.Abp.Domain.Managers
                 var repository = effectiveSp.GetRequiredService<ISqlSugarRepository<ManagedServiceEntity, Guid>>();
                 var nssmExecutor = effectiveSp.GetRequiredService<INssmExecutor>();
                 var processInspector = effectiveSp.GetRequiredService<IServiceProcessInspector>();
+                var appHealthProbe = effectiveSp.GetService<IAppHealthProbe>();
                 var statusHandlers = effectiveSp.GetServices<IServiceStatusChangeHandler>().ToList();
 
                 var allServices = await repository._DbQueryable
@@ -71,14 +72,87 @@ namespace Yi.Abp.Domain.Managers
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    if (service.DeployMode == ServiceDeployModeEnum.WebDirectory || !service.MonitorEnabled)
+                    if (service.DeployMode == ServiceDeployModeEnum.WebDirectory)
+                    {
+                        var existingWeb = _store.GetSnapshot(service.Id);
+                        if (service.MonitorEnabled &&
+                            service.HealthCheckType != HealthCheckTypeEnum.None &&
+                            appHealthProbe != null)
+                        {
+                            var probeResult = await ProbeAppHealthSafeAsync(
+                                appHealthProbe,
+                                service,
+                                cancellationToken);
+                            var checkTime = DateTime.Now;
+                            var webSnapshot = new ServiceMonitorSnapshot
+                            {
+                                ServiceId = service.Id,
+                                ServiceName = service.ServiceName,
+                                DisplayName = service.DisplayName,
+                                DeployMode = service.DeployMode,
+                                MonitorEnabled = true,
+                                Status = existingWeb?.Status ?? service.LastKnownStatus,
+                                PreviousStatus = existingWeb?.PreviousStatus,
+                                Pid = null,
+                                IsProcessAlive = false,
+                                WorkingSetMb = null,
+                                ProcessStartTime = null,
+                                LastCheckTime = checkTime,
+                                LastStatusChangedTime = existingWeb?.LastStatusChangedTime,
+                                LastError = null,
+                                MonitorHeartbeatTime = heartbeatTime,
+                                HealthCheckType = service.HealthCheckType,
+                                AppHealthStatus = probeResult.ToStatusString(),
+                                AppHealthLatencyMs = probeResult.LatencyMs,
+                                AppHealthMessage = probeResult.Message,
+                                AppHealthCheckedAt = probeResult.CheckedAt
+                            };
+                            snapshots.Add(_store.UpsertSnapshot(webSnapshot));
+                        }
+                        else
+                        {
+                            var preserveHealth = service.HealthCheckType != HealthCheckTypeEnum.None && existingWeb != null;
+                            var passiveWebSnapshot = new ServiceMonitorSnapshot
+                            {
+                                ServiceId = service.Id,
+                                ServiceName = service.ServiceName,
+                                DisplayName = service.DisplayName,
+                                DeployMode = service.DeployMode,
+                                MonitorEnabled = false,
+                                Status = existingWeb?.Status ?? service.LastKnownStatus,
+                                PreviousStatus = existingWeb?.PreviousStatus,
+                                Pid = null,
+                                IsProcessAlive = false,
+                                WorkingSetMb = null,
+                                ProcessStartTime = null,
+                                LastCheckTime = existingWeb?.LastCheckTime ?? service.LastCheckTime,
+                                LastStatusChangedTime = existingWeb?.LastStatusChangedTime,
+                                LastError = null,
+                                MonitorHeartbeatTime = heartbeatTime,
+                                HealthCheckType = service.HealthCheckType,
+                                AppHealthStatus = preserveHealth
+                                    ? existingWeb!.AppHealthStatus
+                                    : AppHealthProbeConsts.StatusNotConfigured,
+                                AppHealthLatencyMs = preserveHealth ? existingWeb!.AppHealthLatencyMs : null,
+                                AppHealthMessage = preserveHealth ? existingWeb!.AppHealthMessage : null,
+                                AppHealthCheckedAt = preserveHealth ? existingWeb!.AppHealthCheckedAt : null
+                            };
+                            snapshots.Add(_store.UpsertSnapshot(passiveWebSnapshot));
+                        }
+
+                        continue;
+                    }
+
+                    if (!service.MonitorEnabled)
                     {
                         var existingDisabled = _store.GetSnapshot(service.Id);
+                        var preserveHealth = service.HealthCheckType != HealthCheckTypeEnum.None && existingDisabled != null;
                         var passiveSnapshot = new ServiceMonitorSnapshot
                         {
                             ServiceId = service.Id,
                             ServiceName = service.ServiceName,
                             DisplayName = service.DisplayName,
+                            DeployMode = service.DeployMode,
                             MonitorEnabled = false,
                             Status = existingDisabled?.Status ?? service.LastKnownStatus,
                             PreviousStatus = existingDisabled?.PreviousStatus,
@@ -89,7 +163,14 @@ namespace Yi.Abp.Domain.Managers
                             LastCheckTime = existingDisabled?.LastCheckTime ?? service.LastCheckTime,
                             LastStatusChangedTime = existingDisabled?.LastStatusChangedTime,
                             LastError = null,
-                            MonitorHeartbeatTime = heartbeatTime
+                            MonitorHeartbeatTime = heartbeatTime,
+                            HealthCheckType = service.HealthCheckType,
+                            AppHealthStatus = preserveHealth
+                                ? existingDisabled!.AppHealthStatus
+                                : AppHealthProbeConsts.StatusNotConfigured,
+                            AppHealthLatencyMs = preserveHealth ? existingDisabled!.AppHealthLatencyMs : null,
+                            AppHealthMessage = preserveHealth ? existingDisabled!.AppHealthMessage : null,
+                            AppHealthCheckedAt = preserveHealth ? existingDisabled!.AppHealthCheckedAt : null
                         };
                         snapshots.Add(_store.UpsertSnapshot(passiveSnapshot));
                         continue;
@@ -100,6 +181,7 @@ namespace Yi.Abp.Domain.Managers
                         repository,
                         nssmExecutor,
                         processInspector,
+                        appHealthProbe,
                         statusHandlers,
                         heartbeatTime,
                         cancellationToken);
@@ -136,6 +218,7 @@ namespace Yi.Abp.Domain.Managers
             ISqlSugarRepository<ManagedServiceEntity, Guid> repository,
             INssmExecutor nssmExecutor,
             IServiceProcessInspector processInspector,
+            IAppHealthProbe? appHealthProbe,
             IReadOnlyList<IServiceStatusChangeHandler> statusHandlers,
             DateTime heartbeatTime,
             CancellationToken cancellationToken)
@@ -186,6 +269,29 @@ namespace Yi.Abp.Domain.Managers
                     lastError = processInfo.ErrorMessage;
                 }
 
+                string appHealthStatus;
+                long? appHealthLatencyMs = null;
+                string? appHealthMessage = null;
+                DateTime? appHealthCheckedAt = null;
+
+                if (service.HealthCheckType == HealthCheckTypeEnum.None)
+                {
+                    appHealthStatus = AppHealthProbeConsts.StatusNotConfigured;
+                }
+                else if (resolvedStatus == ServiceStatusEnum.Running && appHealthProbe != null)
+                {
+                    var probeResult = await ProbeAppHealthSafeAsync(appHealthProbe, service, cancellationToken);
+                    appHealthStatus = probeResult.ToStatusString();
+                    appHealthLatencyMs = probeResult.LatencyMs;
+                    appHealthMessage = probeResult.Message;
+                    appHealthCheckedAt = probeResult.CheckedAt;
+                }
+                else
+                {
+                    appHealthStatus = AppHealthProbeConsts.StatusUnhealthy;
+                    appHealthMessage = $"服务当前状态为 {resolvedStatus}，未执行应用级探活";
+                }
+
                 var statusChanged = previousStatus != resolvedStatus;
                 var pidChanged = previousPid != resolvedPid;
 
@@ -194,6 +300,7 @@ namespace Yi.Abp.Domain.Managers
                     ServiceId = service.Id,
                     ServiceName = service.ServiceName,
                     DisplayName = service.DisplayName,
+                    DeployMode = service.DeployMode,
                     MonitorEnabled = true,
                     Status = resolvedStatus,
                     PreviousStatus = statusChanged ? previousStatus : existing?.PreviousStatus,
@@ -204,7 +311,12 @@ namespace Yi.Abp.Domain.Managers
                     LastCheckTime = checkTime,
                     LastStatusChangedTime = statusChanged ? checkTime : existing?.LastStatusChangedTime,
                     LastError = lastError,
-                    MonitorHeartbeatTime = heartbeatTime
+                    MonitorHeartbeatTime = heartbeatTime,
+                    HealthCheckType = service.HealthCheckType,
+                    AppHealthStatus = appHealthStatus,
+                    AppHealthLatencyMs = appHealthLatencyMs,
+                    AppHealthMessage = appHealthMessage,
+                    AppHealthCheckedAt = appHealthCheckedAt
                 };
 
                 var stored = _store.UpsertSnapshot(snapshot);
@@ -254,6 +366,7 @@ namespace Yi.Abp.Domain.Managers
                     ServiceId = service.Id,
                     ServiceName = service.ServiceName,
                     DisplayName = service.DisplayName,
+                    DeployMode = service.DeployMode,
                     MonitorEnabled = true,
                     Status = ServiceStatusEnum.Error,
                     PreviousStatus = statusChanged ? previousStatus : existing?.PreviousStatus,
@@ -264,7 +377,14 @@ namespace Yi.Abp.Domain.Managers
                     LastCheckTime = checkTime,
                     LastStatusChangedTime = statusChanged ? checkTime : existing?.LastStatusChangedTime,
                     LastError = ex.Message,
-                    MonitorHeartbeatTime = heartbeatTime
+                    MonitorHeartbeatTime = heartbeatTime,
+                    HealthCheckType = service.HealthCheckType,
+                    AppHealthStatus = service.HealthCheckType == HealthCheckTypeEnum.None
+                        ? AppHealthProbeConsts.StatusNotConfigured
+                        : AppHealthProbeConsts.StatusUnhealthy,
+                    AppHealthLatencyMs = null,
+                    AppHealthMessage = service.HealthCheckType == HealthCheckTypeEnum.None ? null : ex.Message,
+                    AppHealthCheckedAt = null
                 };
 
                 var storedError = _store.UpsertSnapshot(errorSnapshot);
@@ -387,6 +507,40 @@ namespace Yi.Abp.Domain.Managers
             }
 
             return nssmStatus;
+        }
+
+        private async Task<AppHealthProbeResult> ProbeAppHealthSafeAsync(
+            IAppHealthProbe appHealthProbe,
+            ManagedServiceEntity service,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await appHealthProbe.ProbeAsync(service, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                var redacted = NotificationConfigSanitizer.RedactErrorMessage(
+                    $"应用级探活异常：{ex.Message}",
+                    service.HealthCheckUrl);
+                _logger.LogWarning(
+                    "单服务应用级探活异常（已隔离，不影响其他服务）：{ServiceName}，原因：{Message}",
+                    service.ServiceName,
+                    redacted);
+                return new AppHealthProbeResult
+                {
+                    Enabled = true,
+                    IsHealthy = false,
+                    LatencyMs = 0,
+                    StatusCode = null,
+                    Message = redacted,
+                    CheckedAt = DateTime.Now
+                };
+            }
         }
 
         private void PruneDbPersistTimes(HashSet<Guid> activeIds)

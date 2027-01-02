@@ -20,7 +20,12 @@ import ConfigDrawer, {
 import {
   getMonitorOverview,
   pollMonitorNow,
+  probeHealth,
+  getRetentionSummary,
+  runRetentionCleanup,
+  type AppHealthStatus,
   type MonitorOverview,
+  type RetentionSummary,
   type ServiceMonitorSnapshot
 } from "@/api/keeper/monitor";
 import { restartManagedService, type ServiceStatus } from "@/api/keeper/service";
@@ -35,7 +40,10 @@ const loading = ref(false);
 const pollingNow = ref(false);
 const autoRefresh = ref(true);
 const overview = ref<MonitorOverview | null>(null);
+const retentionSummary = ref<RetentionSummary | null>(null);
+const retentionRunning = ref(false);
 const rowLoading = ref<Record<string, boolean>>({});
+const probeLoading = ref<Record<string, boolean>>({});
 
 const logDrawerVisible = ref(false);
 const logTarget = ref<LogViewerServiceTarget | null>(null);
@@ -58,6 +66,27 @@ const statusConfig: Record<
   Paused: { label: "已暂停", type: "warning" },
   Error: { label: "异常", type: "danger" }
 };
+
+const appHealthConfig: Record<
+  AppHealthStatus,
+  { label: string; type: "success" | "danger" | "info" }
+> = {
+  Healthy: { label: "健康", type: "success" },
+  Unhealthy: { label: "异常", type: "danger" },
+  NotConfigured: { label: "未配置", type: "info" }
+};
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx++;
+  }
+  return `${idx === 0 ? value : value.toFixed(1)} ${units[idx]}`;
+}
 
 const summaryCards = computed(() => {
   const o = overview.value;
@@ -131,6 +160,69 @@ async function loadOverview(silent = false) {
   }
 }
 
+async function loadRetentionSummary() {
+  try {
+    const res = await getRetentionSummary();
+    retentionSummary.value = res.data;
+  } catch {
+    /* 错误已由全局拦截器提示 */
+  }
+}
+
+async function handleRunRetentionCleanup() {
+  try {
+    await ElMessageBox.confirm(
+      "确定立即执行一次备份与审计日志轮转清理吗？正在升级/回滚中的服务备份及至少 1 份最新备份将被自动保护。",
+      "确认执行轮转清理",
+      {
+        confirmButtonText: "立即清理",
+        cancelButtonText: "取消",
+        type: "warning"
+      }
+    );
+  } catch {
+    return;
+  }
+
+  retentionRunning.value = true;
+  try {
+    const res = await runRetentionCleanup();
+    const run = res.data;
+    if (run.isSuccess) {
+      message(
+        `轮转清理完成：删除备份 ${run.deletedBackupCount} 份（释放 ${formatBytes(run.freedBytes)}），清理升级日志 ${run.deletedUpgradeLogCount} 条、通知记录 ${run.deletedNotificationRecordCount} 条`,
+        { type: "success" }
+      );
+    } else {
+      message(`轮转清理未完全成功：${run.errorMessage || "未知错误"}`, {
+        type: "error"
+      });
+    }
+    await loadRetentionSummary();
+  } catch {
+    /* 错误已由全局拦截器提示 */
+  } finally {
+    retentionRunning.value = false;
+  }
+}
+
+async function handleProbeHealth(row: ServiceMonitorSnapshot) {
+  probeLoading.value[row.serviceId] = true;
+  try {
+    const res = await probeHealth(row.serviceId);
+    const data = res.data;
+    message(
+      `「${row.serviceName}」探活${data.isHealthy ? "健康" : "异常"}（${data.latencyMs}ms）：${data.message}`,
+      { type: data.isHealthy ? "success" : "error" }
+    );
+    await loadOverview(true);
+  } catch {
+    /* 错误已由全局拦截器提示 */
+  } finally {
+    probeLoading.value[row.serviceId] = false;
+  }
+}
+
 async function handlePollNow() {
   pollingNow.value = true;
   try {
@@ -201,11 +293,13 @@ watch(autoRefresh, val => {
 
 onMounted(() => {
   void loadOverview();
+  void loadRetentionSummary();
   startAutoRefresh();
 });
 
 onActivated(() => {
   void loadOverview(true);
+  void loadRetentionSummary();
   startAutoRefresh();
 });
 
@@ -308,6 +402,83 @@ onBeforeUnmount(() => {
       </el-card>
     </div>
 
+    <!-- 轮转清理策略与状态卡片 -->
+    <el-card v-if="retentionSummary" shadow="never" class="mb-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+          <div class="flex items-center gap-2">
+            <span class="font-semibold text-sm text-gray-800 dark:text-gray-100">
+              轮转清理策略
+            </span>
+            <el-tag
+              size="small"
+              :type="retentionSummary.policy.enabled ? 'success' : 'info'"
+              effect="light"
+            >
+              {{ retentionSummary.policy.enabled ? "已启用" : "已关闭" }}
+            </el-tag>
+          </div>
+          <span class="text-gray-500">
+            周期：每 {{ retentionSummary.policy.cleanupIntervalHours }} 小时
+          </span>
+          <span class="text-gray-500">
+            备份保留：{{
+              retentionSummary.policy.maxBackupsPerService > 0
+                ? `最多 ${retentionSummary.policy.maxBackupsPerService} 份`
+                : "不限份数"
+            }}（至少保留 {{ retentionSummary.policy.minBackupsToKeep }} 份）/
+            {{
+              retentionSummary.policy.backupRetentionDays > 0
+                ? `${retentionSummary.policy.backupRetentionDays} 天`
+                : "不限天数"
+            }}
+          </span>
+          <span class="text-gray-500">
+            审计留存：升级日志
+            {{
+              retentionSummary.policy.upgradeLogRetentionDays > 0
+                ? `${retentionSummary.policy.upgradeLogRetentionDays} 天`
+                : "永久"
+            }}
+            · 通知记录
+            {{
+              retentionSummary.policy.notificationRecordRetentionDays > 0
+                ? `${retentionSummary.policy.notificationRecordRetentionDays} 天`
+                : "永久"
+            }}
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3 text-xs">
+          <span v-if="retentionSummary.lastRun" class="text-gray-500">
+            上次清理：{{ retentionSummary.lastRun.executedAt }} ·
+            <el-tag
+              size="small"
+              :type="retentionSummary.lastRun.isSuccess ? 'success' : 'danger'"
+              effect="plain"
+            >
+              {{ retentionSummary.lastRun.isSuccess ? "成功" : "异常" }}
+            </el-tag>
+            删备份 {{ retentionSummary.lastRun.deletedBackupCount }} 份（{{
+              formatBytes(retentionSummary.lastRun.freedBytes)
+            }}），清日志 {{ retentionSummary.lastRun.deletedUpgradeLogCount }} 条，清通知
+            {{ retentionSummary.lastRun.deletedNotificationRecordCount }} 条
+          </span>
+          <span v-else class="text-gray-400">尚未执行过轮转清理</span>
+
+          <el-button
+            size="small"
+            type="warning"
+            plain
+            :loading="retentionRunning"
+            @click="handleRunRetentionCleanup"
+          >
+            立即执行清理
+          </el-button>
+        </div>
+      </div>
+    </el-card>
+
     <!-- 托管服务实时监控列表 -->
     <el-card shadow="never">
       <template #header>
@@ -366,6 +537,58 @@ onBeforeUnmount(() => {
             >
               {{ statusConfig[row.status as ServiceStatus]?.label ?? row.status }}
             </el-tag>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="应用探活" min-width="195">
+          <template #default="{ row }">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <template v-if="row.healthCheckType && row.healthCheckType !== 'None'">
+                <el-tooltip
+                  :content="
+                    [
+                      row.appHealthMessage || '尚未执行应用级探活',
+                      row.appHealthCheckedAt ? `探活时间：${row.appHealthCheckedAt}` : ''
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  "
+                  placement="top"
+                >
+                  <el-tag
+                    size="small"
+                    :type="
+                      appHealthConfig[row.appHealthStatus as AppHealthStatus]?.type ??
+                      'info'
+                    "
+                  >
+                    {{ row.healthCheckType }} ·
+                    {{
+                      appHealthConfig[row.appHealthStatus as AppHealthStatus]?.label ??
+                      row.appHealthStatus
+                    }}
+                  </el-tag>
+                </el-tooltip>
+                <span
+                  v-if="row.appHealthLatencyMs != null"
+                  class="text-xs font-mono text-gray-500"
+                >
+                  {{ row.appHealthLatencyMs }}ms
+                </span>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :loading="probeLoading[row.serviceId]"
+                  @click="handleProbeHealth(row)"
+                >
+                  立即探活
+                </el-button>
+              </template>
+              <el-tag v-else size="small" type="info" effect="plain">
+                未配置
+              </el-tag>
+            </div>
           </template>
         </el-table-column>
 

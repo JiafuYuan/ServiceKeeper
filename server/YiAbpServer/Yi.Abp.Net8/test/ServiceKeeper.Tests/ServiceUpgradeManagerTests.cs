@@ -1162,6 +1162,9 @@ public class ServiceUpgradeManagerTests : IDisposable
         public Task<NssmCommandResult> InstallAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmCommandResult { IsSuccess = true });
 
+        public Task<NssmCommandResult> ApplyRuntimeConfigAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+
         public Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default)
         {
             CurrentStatus = ServiceStatusEnum.Running;

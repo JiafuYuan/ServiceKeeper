@@ -68,6 +68,8 @@ namespace Yi.Abp.Domain.Managers
 
         Task<NssmCommandResult> InstallAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default);
 
+        Task<NssmCommandResult> ApplyRuntimeConfigAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default);
+
         Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default);
 
         Task<NssmCommandResult> StopAsync(string serviceName, CancellationToken cancellationToken = default);

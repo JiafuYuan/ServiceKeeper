@@ -1,5 +1,12 @@
 import { http } from "@/utils/http";
-import type { NssmInfo, ServiceStatus } from "./service";
+import type {
+  HealthCheckType,
+  NssmInfo,
+  ServiceDeployMode,
+  ServiceStatus
+} from "./service";
+
+export type AppHealthStatus = "NotConfigured" | "Healthy" | "Unhealthy";
 
 export interface MonitorEngineStatus {
   isEngineRunning: boolean;
@@ -15,6 +22,7 @@ export interface ServiceMonitorSnapshot {
   serviceId: string;
   serviceName: string;
   displayName: string;
+  deployMode: ServiceDeployMode;
   workDirectory: string;
   currentVersion?: string | null;
   monitorEnabled: boolean;
@@ -28,6 +36,51 @@ export interface ServiceMonitorSnapshot {
   lastStatusChangedTime?: string | null;
   lastError?: string | null;
   monitorHeartbeatTime?: string | null;
+  healthCheckType: HealthCheckType;
+  appHealthStatus: AppHealthStatus;
+  appHealthLatencyMs?: number | null;
+  appHealthMessage?: string | null;
+  appHealthCheckedAt?: string | null;
+}
+
+export interface AppHealthProbeResult {
+  serviceId: string;
+  serviceName: string;
+  healthCheckType: HealthCheckType;
+  enabled: boolean;
+  isHealthy: boolean;
+  appHealthStatus: AppHealthStatus;
+  latencyMs: number;
+  statusCode?: number | null;
+  message: string;
+  checkedAt: string;
+}
+
+export interface RetentionPolicy {
+  enabled: boolean;
+  cleanupIntervalHours: number;
+  maxBackupsPerService: number;
+  minBackupsToKeep: number;
+  backupRetentionDays: number;
+  upgradeLogRetentionDays: number;
+  notificationRecordRetentionDays: number;
+}
+
+export interface RetentionCleanupRun {
+  executedAt: string;
+  durationMs: number;
+  isSuccess: boolean;
+  deletedBackupCount: number;
+  freedBytes: number;
+  skippedLockedServiceCount: number;
+  deletedUpgradeLogCount: number;
+  deletedNotificationRecordCount: number;
+  errorMessage?: string | null;
+}
+
+export interface RetentionSummary {
+  policy: RetentionPolicy;
+  lastRun?: RetentionCleanupRun | null;
 }
 
 export interface MonitorOverview {
@@ -97,5 +150,29 @@ export const getServiceLogs = (
     "get",
     `/service-monitor/${serviceId}/logs`,
     { params }
+  );
+};
+
+/** 按需立即执行单服务应用级健康检查探活 */
+export const probeHealth = (serviceId: string) => {
+  return http.request<{ data: AppHealthProbeResult }>(
+    "post",
+    `/service-monitor/${serviceId}/probe-health`
+  );
+};
+
+/** 获取当前生效的轮转清理配置与最近一次清理摘要 */
+export const getRetentionSummary = () => {
+  return http.request<{ data: RetentionSummary }>(
+    "get",
+    "/service-monitor/retention-summary"
+  );
+};
+
+/** 手动触发一次备份与审计日志轮转清理 */
+export const runRetentionCleanup = () => {
+  return http.request<{ data: RetentionCleanupRun }>(
+    "post",
+    "/service-monitor/run-retention-cleanup"
   );
 };

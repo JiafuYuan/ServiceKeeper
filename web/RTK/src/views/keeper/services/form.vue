@@ -7,7 +7,11 @@ import HostPathPickerDialog from "./HostPathPickerDialog.vue";
 import {
   DEFAULT_PRESERVE_PATTERNS,
   detectStartupPrograms,
+  type HealthCheckType,
   type ManagedServiceFormModel,
+  type ServiceEnvVarItem,
+  type ServiceExitAction,
+  type ServiceStartMode,
   type StartupProgramCandidate
 } from "@/api/keeper/service";
 
@@ -24,6 +28,32 @@ const preservePickerVisible = ref(false);
 const hostPickerVisible = ref(false);
 const hostPickerMode = ref<"directory" | "executable">("directory");
 const isWebDirectory = computed(() => formData.value.deployMode === "WebDirectory");
+const healthCheckType = computed<HealthCheckType>(
+  () => formData.value.healthCheckType ?? "None"
+);
+const isHealthCheckEnabled = computed(() => healthCheckType.value !== "None");
+
+if (!formData.value.healthCheckType) {
+  formData.value.healthCheckType = "None";
+}
+if (formData.value.healthCheckTimeoutSeconds == null) {
+  formData.value.healthCheckTimeoutSeconds = 5;
+}
+if (!formData.value.environmentVariables) {
+  formData.value.environmentVariables = [];
+}
+if (!formData.value.startMode) {
+  formData.value.startMode = "Auto";
+}
+if (formData.value.restartDelayMs == null) {
+  formData.value.restartDelayMs = 5000;
+}
+if (formData.value.throttleSeconds == null) {
+  formData.value.throttleSeconds = 15;
+}
+if (!formData.value.exitAction) {
+  formData.value.exitAction = "Restart";
+}
 
 const detectingStartup = ref(false);
 const detectedCandidates = ref<StartupProgramCandidate[]>([]);
@@ -31,8 +61,28 @@ const detectStatusHint = ref("");
 const detectStatusType = ref<"info" | "success" | "warning">("info");
 
 const SERVICE_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$/;
+const ENV_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/;
 const WINDOWS_DRIVE_ABS_PATH_REGEX = /^[A-Za-z]:[\\/]/;
 const WINDOWS_UNC_PATH_REGEX = /^\\\\[^\\]+\\[^\\]+/;
+
+const startModeOptions: { label: string; value: ServiceStartMode; desc: string }[] = [
+  { label: "自动启动 (Auto)", value: "Auto", desc: "SERVICE_AUTO_START" },
+  { label: "延迟自动启动 (DelayedAuto)", value: "DelayedAuto", desc: "SERVICE_DELAYED_AUTO_START" },
+  { label: "手动启动 (Demand)", value: "Demand", desc: "SERVICE_DEMAND_START" },
+  { label: "已禁用 (Disabled)", value: "Disabled", desc: "SERVICE_DISABLED" }
+];
+
+const exitActionOptions: { label: string; value: ServiceExitAction }[] = [
+  { label: "自动重启 (Restart)", value: "Restart" },
+  { label: "忽略退出 (Ignore)", value: "Ignore" },
+  { label: "正常停止 (Exit)", value: "Exit" },
+  { label: "强制终止 (Suicide)", value: "Suicide" }
+];
+
+const DOTNET_ENV_PRESETS: ServiceEnvVarItem[] = [
+  { key: "ASPNETCORE_ENVIRONMENT", value: "Production" },
+  { key: "ASPNETCORE_URLS", value: "http://*:5000" }
+];
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -171,6 +221,213 @@ const formRules: FormRules = {
       max: 300,
       message: "健康观察时间范围 1 ~ 300 秒",
       trigger: "blur"
+    }
+  ],
+  healthCheckUrl: [
+    {
+      validator: (_rule, value: string, callback) => {
+        if (healthCheckType.value !== "Http") {
+          callback();
+          return;
+        }
+        const raw = value ?? "";
+        if (!raw.trim()) {
+          callback(new Error("HTTP 探活模式下必须填写探活 URL"));
+          return;
+        }
+        if (hasControlChars(raw)) {
+          callback(new Error("探活 URL 不能包含控制字符"));
+          return;
+        }
+        const trimmed = raw.trim();
+        if (/\s/.test(trimmed)) {
+          callback(new Error("探活 URL 不能包含空白字符"));
+          return;
+        }
+        if (trimmed.length > 500) {
+          callback(new Error("探活 URL 长度不能超过 500 字符"));
+          return;
+        }
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            callback(new Error("仅允许 http:// 或 https:// 协议"));
+            return;
+          }
+        } catch {
+          callback(new Error("请输入合法的绝对 URL（如 http://127.0.0.1:5000/health）"));
+          return;
+        }
+        callback();
+      },
+      trigger: "blur"
+    }
+  ],
+  healthCheckTcpHost: [
+    {
+      validator: (_rule, value: string, callback) => {
+        if (healthCheckType.value !== "Tcp") {
+          callback();
+          return;
+        }
+        const raw = value ?? "";
+        if (!raw.trim()) {
+          callback();
+          return;
+        }
+        if (hasControlChars(raw) || /\s/.test(raw.trim())) {
+          callback(new Error("TCP 探活主机不能包含空白或控制字符"));
+          return;
+        }
+        if (raw.trim().length > 128) {
+          callback(new Error("TCP 探活主机长度不能超过 128 字符"));
+          return;
+        }
+        callback();
+      },
+      trigger: "blur"
+    }
+  ],
+  healthCheckTcpPort: [
+    {
+      validator: (_rule, value: number | null | undefined, callback) => {
+        if (healthCheckType.value !== "Tcp") {
+          callback();
+          return;
+        }
+        if (value == null || !Number.isInteger(value) || value < 1 || value > 65535) {
+          callback(new Error("TCP 探活端口必填，范围 1 ~ 65535"));
+          return;
+        }
+        callback();
+      },
+      trigger: ["blur", "change"]
+    }
+  ],
+  healthCheckTimeoutSeconds: [
+    {
+      validator: (_rule, value: number | undefined, callback) => {
+        if (!isHealthCheckEnabled.value) {
+          callback();
+          return;
+        }
+        if (value == null || value < 1 || value > 30) {
+          callback(new Error("单次探活超时范围 1 ~ 30 秒"));
+          return;
+        }
+        callback();
+      },
+      trigger: ["blur", "change"]
+    }
+  ],
+  healthCheckExpectedStatusCode: [
+    {
+      validator: (_rule, value: number | null | undefined, callback) => {
+        if (healthCheckType.value !== "Http" || value == null) {
+          callback();
+          return;
+        }
+        if (!Number.isInteger(value) || value < 100 || value > 599) {
+          callback(new Error("预期 HTTP 状态码范围 100 ~ 599（留空默认任意 2xx）"));
+          return;
+        }
+        callback();
+      },
+      trigger: ["blur", "change"]
+    }
+  ],
+  maxBackupsToKeep: [
+    {
+      validator: (_rule, value: number | null | undefined, callback) => {
+        if (value == null) {
+          callback();
+          return;
+        }
+        if (!Number.isInteger(value) || value < 1 || value > 1000) {
+          callback(new Error("保留备份上限范围 1 ~ 1000（留空继承全局配置）"));
+          return;
+        }
+        callback();
+      },
+      trigger: ["blur", "change"]
+    }
+  ],
+  restartDelayMs: [
+    {
+      validator: (_rule, value: number | undefined, callback) => {
+        if (isWebDirectory.value) {
+          callback();
+          return;
+        }
+        if (value == null || value < 0 || value > 300000) {
+          callback(new Error("重启退避延迟范围 0 ~ 300000 毫秒"));
+          return;
+        }
+        callback();
+      },
+      trigger: ["blur", "change"]
+    }
+  ],
+  throttleSeconds: [
+    {
+      validator: (_rule, value: number | undefined, callback) => {
+        if (isWebDirectory.value) {
+          callback();
+          return;
+        }
+        if (value == null || value < 0 || value > 3600) {
+          callback(new Error("异常节流秒数范围 0 ~ 3600 秒"));
+          return;
+        }
+        callback();
+      },
+      trigger: ["blur", "change"]
+    }
+  ],
+  environmentVariables: [
+    {
+      validator: (_rule, value: ServiceEnvVarItem[] | undefined, callback) => {
+        if (isWebDirectory.value || !value || value.length === 0) {
+          callback();
+          return;
+        }
+        if (value.length > 100) {
+          callback(new Error("单服务环境变量数量不能超过 100 条"));
+          return;
+        }
+        const seen = new Set<string>();
+        for (let i = 0; i < value.length; i++) {
+          const item = value[i];
+          const key = item.key ?? "";
+          const val = item.value ?? "";
+          if (!key || !ENV_KEY_REGEX.test(key)) {
+            callback(
+              new Error(
+                `第 ${i + 1} 条环境变量名「${key || "(空)"}」格式不合法：须以字母或下划线开头，仅允许字母/数字/_ . -，不含等号或空格`
+              )
+            );
+            return;
+          }
+          const lower = key.toLowerCase();
+          if (seen.has(lower)) {
+            callback(
+              new Error(`环境变量名「${key}」重复（不区分大小写）`)
+            );
+            return;
+          }
+          seen.add(lower);
+          if (val.length > 4096) {
+            callback(new Error(`环境变量「${key}」的值长度不能超过 4096 字符`));
+            return;
+          }
+          if (hasControlChars(val)) {
+            callback(new Error(`环境变量「${key}」的值不能包含换行或控制字符`));
+            return;
+          }
+        }
+        callback();
+      },
+      trigger: "change"
     }
   ]
 };
@@ -331,6 +588,60 @@ function handleOpenPreservePicker() {
 
 function handlePreservePickerConfirm(patterns: string[]) {
   formData.value.preservePatterns = patterns;
+}
+
+function handleHealthCheckTypeChange(nextType: HealthCheckType) {
+  if (nextType === "Tcp" && !formData.value.healthCheckTcpHost?.trim()) {
+    formData.value.healthCheckTcpHost = "127.0.0.1";
+  }
+  if (nextType !== "None" && !formData.value.healthCheckTimeoutSeconds) {
+    formData.value.healthCheckTimeoutSeconds = 5;
+  }
+  ruleFormRef.value?.clearValidate([
+    "healthCheckUrl",
+    "healthCheckTcpHost",
+    "healthCheckTcpPort",
+    "healthCheckTimeoutSeconds",
+    "healthCheckExpectedStatusCode"
+  ]);
+}
+
+function handleAddEnvVar() {
+  if (!formData.value.environmentVariables) {
+    formData.value.environmentVariables = [];
+  }
+  if (formData.value.environmentVariables.length >= 100) {
+    message("单服务环境变量上限为 100 条", { type: "warning" });
+    return;
+  }
+  formData.value.environmentVariables.push({ key: "", value: "" });
+}
+
+function handleRemoveEnvVar(index: number) {
+  formData.value.environmentVariables?.splice(index, 1);
+  ruleFormRef.value?.validateField("environmentVariables").catch(() => {});
+}
+
+function handleAddEnvPreset(preset: ServiceEnvVarItem) {
+  if (!formData.value.environmentVariables) {
+    formData.value.environmentVariables = [];
+  }
+  const exists = formData.value.environmentVariables.some(
+    item => item.key.trim().toLowerCase() === preset.key.toLowerCase()
+  );
+  if (exists) {
+    message(`环境变量「${preset.key}」已存在`, { type: "warning" });
+    return;
+  }
+  if (formData.value.environmentVariables.length >= 100) {
+    message("单服务环境变量上限为 100 条", { type: "warning" });
+    return;
+  }
+  formData.value.environmentVariables.push({
+    key: preset.key,
+    value: preset.value
+  });
+  ruleFormRef.value?.validateField("environmentVariables").catch(() => {});
 }
 
 function getRef() {
@@ -645,8 +956,8 @@ defineExpose({ getRef });
         </div>
       </el-form-item>
 
-      <el-row v-if="!isWebDirectory" :gutter="16">
-        <el-col :span="12">
+      <el-row :gutter="16">
+        <el-col v-if="!isWebDirectory" :span="12">
           <el-form-item label="停服超时(秒)" prop="stopTimeoutSeconds">
             <el-input-number
               v-model="formData.stopTimeoutSeconds"
@@ -657,12 +968,36 @@ defineExpose({ getRef });
             />
           </el-form-item>
         </el-col>
-        <el-col :span="12">
+        <el-col v-if="!isWebDirectory || isHealthCheckEnabled" :span="12">
           <el-form-item label="健康观察(秒)" prop="healthCheckSeconds">
             <el-input-number
               v-model="formData.healthCheckSeconds"
               :min="1"
               :max="300"
+              controls-position="right"
+              class="!w-full"
+            />
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item prop="maxBackupsToKeep">
+            <template #label>
+              <span class="inline-flex items-center gap-1">
+                <span>保留备份上限</span>
+                <el-tooltip
+                  content="单服务日期备份最大保留份数（1~1000），留空时继承全局 Retention.MaxBackupsPerService 配置"
+                  placement="top"
+                >
+                  <span class="help-dot">?</span>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-input-number
+              v-model="formData.maxBackupsToKeep"
+              :min="1"
+              :max="1000"
+              :value-on-clear="null"
+              placeholder="留空继承全局"
               controls-position="right"
               class="!w-full"
             />
@@ -681,7 +1016,7 @@ defineExpose({ getRef });
             />
           </el-form-item>
         </el-col>
-        <el-col v-if="!isWebDirectory" :span="12">
+        <el-col v-if="!isWebDirectory || isHealthCheckEnabled" :span="12">
           <el-form-item label="启用巡检监控" prop="monitorEnabled" class="!mb-0">
             <el-switch
               v-model="formData.monitorEnabled"
@@ -692,6 +1027,246 @@ defineExpose({ getRef });
           </el-form-item>
         </el-col>
       </el-row>
+    </div>
+
+    <!-- 区块 4：应用级健康检查 -->
+    <div class="form-section" :class="{ 'mb-0': isWebDirectory }">
+      <div class="section-header">
+        <span class="section-title">应用级健康检查</span>
+        <span class="section-sub">
+          升级观察期与运行监控将额外探测 HTTP 接口或 TCP 端口，未通过将触发自动回滚
+        </span>
+      </div>
+
+      <el-form-item label="探活方式" prop="healthCheckType">
+        <el-radio-group
+          v-model="formData.healthCheckType"
+          @change="val => handleHealthCheckTypeChange(val as HealthCheckType)"
+        >
+          <el-radio-button value="None">关闭</el-radio-button>
+          <el-radio-button value="Http">HTTP 探活</el-radio-button>
+          <el-radio-button value="Tcp">TCP 探活</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+
+      <template v-if="healthCheckType === 'Http'">
+        <el-form-item label="探活 URL" prop="healthCheckUrl">
+          <el-input
+            v-model="formData.healthCheckUrl"
+            placeholder="例如：http://127.0.0.1:5000/health（仅支持 http:// 或 https://）"
+            clearable
+          />
+        </el-form-item>
+        <el-row :gutter="16">
+          <el-col :span="12">
+            <el-form-item label="单次超时(秒)" prop="healthCheckTimeoutSeconds" class="!mb-0">
+              <el-input-number
+                v-model="formData.healthCheckTimeoutSeconds"
+                :min="1"
+                :max="30"
+                controls-position="right"
+                class="!w-full"
+              />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="预期状态码" prop="healthCheckExpectedStatusCode" class="!mb-0">
+              <el-input-number
+                v-model="formData.healthCheckExpectedStatusCode"
+                :min="100"
+                :max="599"
+                :value-on-clear="null"
+                placeholder="留空默认任意 2xx"
+                controls-position="right"
+                class="!w-full"
+              />
+            </el-form-item>
+          </el-col>
+        </el-row>
+      </template>
+
+      <template v-else-if="healthCheckType === 'Tcp'">
+        <el-row :gutter="16">
+          <el-col :span="12">
+            <el-form-item label="探活主机" prop="healthCheckTcpHost">
+              <el-input
+                v-model="formData.healthCheckTcpHost"
+                placeholder="默认 127.0.0.1"
+                clearable
+              />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="探活端口" prop="healthCheckTcpPort">
+              <el-input-number
+                v-model="formData.healthCheckTcpPort"
+                :min="1"
+                :max="65535"
+                :value-on-clear="null"
+                placeholder="1 ~ 65535"
+                controls-position="right"
+                class="!w-full"
+              />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="16">
+          <el-col :span="12">
+            <el-form-item label="单次超时(秒)" prop="healthCheckTimeoutSeconds" class="!mb-0">
+              <el-input-number
+                v-model="formData.healthCheckTimeoutSeconds"
+                :min="1"
+                :max="30"
+                controls-position="right"
+                class="!w-full"
+              />
+            </el-form-item>
+          </el-col>
+        </el-row>
+      </template>
+    </div>
+
+    <!-- 区块 5：NSSM 高级运行参数（仅 Windows 服务模式显示） -->
+    <div v-if="!isWebDirectory" class="form-section mb-0">
+      <div class="section-header">
+        <span class="section-title">NSSM 高级运行参数</span>
+        <span class="section-sub">
+          安装时自动写入 NSSM；已安装服务修改后请在列表执行「同步 NSSM 配置」并重启生效
+        </span>
+      </div>
+
+      <el-row :gutter="16">
+        <el-col :span="12">
+          <el-form-item label="启动类型" prop="startMode">
+            <el-select v-model="formData.startMode" class="!w-full">
+              <el-option
+                v-for="opt in startModeOptions"
+                :key="opt.value"
+                :label="opt.label"
+                :value="opt.value"
+              />
+            </el-select>
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item label="崩溃退出动作" prop="exitAction">
+            <el-select v-model="formData.exitAction" class="!w-full">
+              <el-option
+                v-for="opt in exitActionOptions"
+                :key="opt.value"
+                :label="opt.label"
+                :value="opt.value"
+              />
+            </el-select>
+          </el-form-item>
+        </el-col>
+      </el-row>
+
+      <el-row :gutter="16">
+        <el-col :span="12">
+          <el-form-item prop="restartDelayMs">
+            <template #label>
+              <span class="inline-flex items-center gap-1">
+                <span>重启延迟(ms)</span>
+                <el-tooltip
+                  content="对应 NSSM AppRestartDelay，进程崩溃退出后等待多少毫秒再自动拉起（0~300000）"
+                  placement="top"
+                >
+                  <span class="help-dot">?</span>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-input-number
+              v-model="formData.restartDelayMs"
+              :min="0"
+              :max="300000"
+              :step="1000"
+              controls-position="right"
+              class="!w-full"
+            />
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item prop="throttleSeconds">
+            <template #label>
+              <span class="inline-flex items-center gap-1">
+                <span>异常节流(秒)</span>
+                <el-tooltip
+                  content="对应 NSSM AppThrottle（后端自动换算毫秒），进程持续运行不满此时长即崩溃将触发指数退避（0~3600）"
+                  placement="top"
+                >
+                  <span class="help-dot">?</span>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-input-number
+              v-model="formData.throttleSeconds"
+              :min="0"
+              :max="3600"
+              controls-position="right"
+              class="!w-full"
+            />
+          </el-form-item>
+        </el-col>
+      </el-row>
+
+      <el-form-item label="环境变量" prop="environmentVariables" class="!mb-0">
+        <div class="w-full">
+          <div class="flex flex-wrap items-center gap-2 mb-2">
+            <el-button size="small" type="primary" plain @click="handleAddEnvVar">
+              + 添加环境变量
+            </el-button>
+            <el-button
+              v-for="preset in DOTNET_ENV_PRESETS"
+              :key="preset.key"
+              size="small"
+              plain
+              @click="handleAddEnvPreset(preset)"
+            >
+              + {{ preset.key }}={{ preset.value }}
+            </el-button>
+          </div>
+
+          <div
+            v-if="!formData.environmentVariables?.length"
+            class="text-xs text-gray-400 p-2 rounded border border-dashed border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900/40"
+          >
+            暂未配置进程专属环境变量（对应 NSSM AppEnvironmentExtra，上限 100 条）
+          </div>
+
+          <div v-else class="flex flex-col gap-2">
+            <div
+              v-for="(item, idx) in formData.environmentVariables"
+              :key="idx"
+              class="flex items-center gap-2"
+            >
+              <el-input
+                v-model="item.key"
+                size="small"
+                placeholder="变量名（如 ASPNETCORE_ENVIRONMENT）"
+                class="!w-[240px]"
+                @input="ruleFormRef?.validateField('environmentVariables').catch(() => {})"
+              />
+              <span class="text-gray-400 font-mono">=</span>
+              <el-input
+                v-model="item.value"
+                size="small"
+                placeholder="变量值（不含换行/控制字符）"
+                class="flex-1"
+                @input="ruleFormRef?.validateField('environmentVariables').catch(() => {})"
+              />
+              <el-button
+                link
+                type="danger"
+                size="small"
+                @click="handleRemoveEnvVar(idx)"
+              >
+                删除
+              </el-button>
+            </div>
+          </div>
+        </div>
+      </el-form-item>
     </div>
 
     <HostPathPickerDialog

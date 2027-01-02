@@ -12,6 +12,17 @@ export type ServiceStatus =
 
 export type ServiceDeployMode = "WindowsService" | "WebDirectory";
 
+export type HealthCheckType = "None" | "Http" | "Tcp";
+
+export type ServiceStartMode = "Auto" | "DelayedAuto" | "Demand" | "Disabled";
+
+export type ServiceExitAction = "Restart" | "Ignore" | "Exit" | "Suicide";
+
+export interface ServiceEnvVarItem {
+  key: string;
+  value: string;
+}
+
 export interface ManagedServiceItem {
   id: string;
   serviceName: string;
@@ -29,6 +40,19 @@ export interface ManagedServiceItem {
   healthCheckSeconds: number;
   autoRollbackOnFail: boolean;
   monitorEnabled: boolean;
+  healthCheckType: HealthCheckType;
+  healthCheckUrl?: string | null;
+  healthCheckTcpHost?: string | null;
+  healthCheckTcpPort?: number | null;
+  healthCheckTimeoutSeconds: number;
+  healthCheckExpectedStatusCode?: number | null;
+  maxBackupsToKeep?: number | null;
+  environmentVariablesJson?: string | null;
+  environmentVariables: ServiceEnvVarItem[];
+  startMode: ServiceStartMode;
+  restartDelayMs: number;
+  throttleSeconds: number;
+  exitAction: ServiceExitAction | string;
   currentVersion?: string | null;
   lastKnownStatus: ServiceStatus;
   lastPid?: number | null;
@@ -53,6 +77,18 @@ export interface ManagedServiceFormModel {
   healthCheckSeconds: number;
   autoRollbackOnFail: boolean;
   monitorEnabled: boolean;
+  healthCheckType?: HealthCheckType;
+  healthCheckUrl?: string;
+  healthCheckTcpHost?: string;
+  healthCheckTcpPort?: number | null;
+  healthCheckTimeoutSeconds?: number;
+  healthCheckExpectedStatusCode?: number | null;
+  maxBackupsToKeep?: number | null;
+  environmentVariables?: ServiceEnvVarItem[];
+  startMode?: ServiceStartMode;
+  restartDelayMs?: number;
+  throttleSeconds?: number;
+  exitAction?: ServiceExitAction | string;
   currentVersion?: string;
 }
 
@@ -173,6 +209,14 @@ export const uninstallManagedService = (id: string) => {
   return http.request<{ data: ServiceControlResult }>(
     "post",
     `/managed-service/${id}/uninstall`
+  );
+};
+
+/** 同步已安装 Windows 服务的 NSSM 运行配置 */
+export const syncNssmConfig = (id: string) => {
+  return http.request<{ data: ServiceControlResult }>(
+    "post",
+    `/managed-service/${id}/sync-nssm-config`
   );
 };
 
