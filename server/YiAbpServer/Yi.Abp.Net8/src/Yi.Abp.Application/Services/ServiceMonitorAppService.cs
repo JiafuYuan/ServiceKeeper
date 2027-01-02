@@ -1,7 +1,9 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Volo.Abp;
 using Volo.Abp.Application.Services;
+using Volo.Abp.Uow;
 using Yi.Abp.Application.Contracts.Dtos.Keeper;
 using Yi.Abp.Application.Contracts.IServices;
 using Yi.Abp.Domain.Entities;
@@ -25,19 +27,48 @@ namespace Yi.Abp.Application.Services
         private readonly IServiceMonitorPoller _monitorPoller;
         private readonly IServiceLogReader _logReader;
         private readonly INssmExecutor _nssmExecutor;
+        private readonly IAppHealthProbe _appHealthProbe;
+        private readonly IRetentionCleanupManager _retentionCleanupManager;
+        private readonly IUnitOfWorkManager? _unitOfWorkManager;
 
+        [ActivatorUtilitiesConstructor]
         public ServiceMonitorAppService(
             ISqlSugarRepository<ManagedServiceEntity, Guid> serviceRepository,
             IServiceMonitorStore monitorStore,
             IServiceMonitorPoller monitorPoller,
             IServiceLogReader logReader,
-            INssmExecutor nssmExecutor)
+            INssmExecutor nssmExecutor,
+            IAppHealthProbe appHealthProbe,
+            IRetentionCleanupManager retentionCleanupManager,
+            IUnitOfWorkManager unitOfWorkManager)
         {
             _serviceRepository = serviceRepository;
             _monitorStore = monitorStore;
             _monitorPoller = monitorPoller;
             _logReader = logReader;
             _nssmExecutor = nssmExecutor;
+            _appHealthProbe = appHealthProbe;
+            _retentionCleanupManager = retentionCleanupManager;
+            _unitOfWorkManager = unitOfWorkManager;
+        }
+
+        internal ServiceMonitorAppService(
+            ISqlSugarRepository<ManagedServiceEntity, Guid> serviceRepository,
+            IServiceMonitorStore monitorStore,
+            IServiceMonitorPoller monitorPoller,
+            IServiceLogReader logReader,
+            INssmExecutor nssmExecutor,
+            IAppHealthProbe appHealthProbe,
+            IRetentionCleanupManager retentionCleanupManager)
+        {
+            _serviceRepository = serviceRepository;
+            _monitorStore = monitorStore;
+            _monitorPoller = monitorPoller;
+            _logReader = logReader;
+            _nssmExecutor = nssmExecutor;
+            _appHealthProbe = appHealthProbe;
+            _retentionCleanupManager = retentionCleanupManager;
+            _unitOfWorkManager = null;
         }
 
         [HttpGet("overview")]
@@ -155,6 +186,128 @@ namespace Yi.Abp.Application.Services
             };
         }
 
+        [HttpPost("{serviceId:guid}/probe-health")]
+        [Permission(ServiceKeeperPermissions.MonitorView)]
+        [UnitOfWork(IsDisabled = true)]
+        public async Task<AppHealthProbeResultDto> ProbeHealthAsync([FromRoute] Guid serviceId)
+        {
+            var service = await GetRequiredServiceInShortUowAsync(serviceId);
+            var probe = await _appHealthProbe.ProbeAsync(service);
+            var statusText = probe.ToStatusString();
+
+            var existing = _monitorStore.GetSnapshot(service.Id);
+            var engineState = _monitorStore.GetEngineState();
+            var updatedSnapshot = existing != null
+                ? existing.Clone()
+                : new ServiceMonitorSnapshot
+                {
+                    ServiceId = service.Id,
+                    ServiceName = service.ServiceName,
+                    DisplayName = service.DisplayName,
+                    DeployMode = service.DeployMode,
+                    MonitorEnabled = service.MonitorEnabled,
+                    Status = service.LastKnownStatus,
+                    Pid = service.LastPid,
+                    IsProcessAlive = service.LastKnownStatus == ServiceStatusEnum.Running && service.LastPid is > 0,
+                    LastCheckTime = service.LastCheckTime,
+                    MonitorHeartbeatTime = engineState.LastHeartbeatTime
+                };
+
+            updatedSnapshot.DeployMode = service.DeployMode;
+            updatedSnapshot.HealthCheckType = service.HealthCheckType;
+            updatedSnapshot.AppHealthStatus = statusText;
+            updatedSnapshot.AppHealthLatencyMs = probe.Enabled ? probe.LatencyMs : null;
+            updatedSnapshot.AppHealthMessage = probe.Message;
+            updatedSnapshot.AppHealthCheckedAt = probe.CheckedAt;
+            _monitorStore.UpsertSnapshot(updatedSnapshot);
+
+            return new AppHealthProbeResultDto
+            {
+                ServiceId = service.Id,
+                ServiceName = service.ServiceName,
+                HealthCheckType = service.HealthCheckType,
+                Enabled = probe.Enabled,
+                IsHealthy = probe.IsHealthy,
+                AppHealthStatus = statusText,
+                LatencyMs = probe.LatencyMs,
+                StatusCode = probe.StatusCode,
+                Message = probe.Message,
+                CheckedAt = probe.CheckedAt
+            };
+        }
+
+        [HttpGet("retention-summary")]
+        [Permission(ServiceKeeperPermissions.MonitorView)]
+        public Task<RetentionSummaryDto> GetRetentionSummaryAsync()
+        {
+            var policy = _retentionCleanupManager.GetEffectivePolicy();
+            var lastRun = _retentionCleanupManager.GetLastSummary();
+
+            return Task.FromResult(new RetentionSummaryDto
+            {
+                Policy = new RetentionPolicyDto
+                {
+                    Enabled = policy.Enabled,
+                    CleanupIntervalHours = policy.CleanupIntervalHours,
+                    MaxBackupsPerService = policy.MaxBackupsPerService,
+                    MinBackupsToKeep = policy.MinBackupsToKeep,
+                    BackupRetentionDays = policy.BackupRetentionDays,
+                    UpgradeLogRetentionDays = policy.UpgradeLogRetentionDays,
+                    NotificationRecordRetentionDays = policy.NotificationRecordRetentionDays
+                },
+                LastRun = lastRun == null ? null : MapRetentionRunDto(lastRun)
+            });
+        }
+
+        [HttpPost("run-retention-cleanup")]
+        [Permission(ServiceKeeperPermissions.ServiceEdit)]
+        [UnitOfWork(IsDisabled = true)]
+        public async Task<RetentionCleanupRunDto> RunRetentionCleanupAsync(CancellationToken cancellationToken = default)
+        {
+            var summary = await _retentionCleanupManager.RunCleanupAsync(cancellationToken, failIfBusy: true);
+            return MapRetentionRunDto(summary);
+        }
+
+        private async Task<ManagedServiceEntity> GetRequiredServiceInShortUowAsync(Guid serviceId)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                return await GetRequiredServiceAsync(serviceId);
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            var db = await _serviceRepository.GetDbContextAsync();
+            var entity = await db.Queryable<ManagedServiceEntity>()
+                .Where(x => x.Id == serviceId && !x.IsDeleted)
+                .FirstAsync();
+            await uow.CompleteAsync(CancellationToken.None);
+
+            if (entity == null)
+            {
+                throw new UserFriendlyException("未找到指定的托管服务记录。");
+            }
+
+            return entity;
+        }
+
+        private static RetentionCleanupRunDto MapRetentionRunDto(RetentionCleanupSummary summary)
+        {
+            return new RetentionCleanupRunDto
+            {
+                ExecutedAt = summary.ExecutedAt,
+                DurationMs = summary.DurationMs,
+                IsSuccess = summary.IsSuccess,
+                DeletedBackupCount = summary.DeletedBackupCount,
+                FreedBytes = summary.FreedBytes,
+                SkippedLockedServiceCount = summary.SkippedLockedServiceCount,
+                DeletedUpgradeLogCount = summary.DeletedUpgradeLogCount,
+                DeletedNotificationRecordCount = summary.DeletedNotificationRecordCount,
+                ErrorMessage = summary.ErrorMessage
+            };
+        }
+
         private async Task<ManagedServiceEntity> GetRequiredServiceAsync(Guid serviceId)
         {
             var entity = await _serviceRepository.GetFirstAsync(x => x.Id == serviceId && !x.IsDeleted);
@@ -214,11 +367,20 @@ namespace Yi.Abp.Application.Services
                 effectiveIsAlive = effectivePid.HasValue && snapshot!.IsProcessAlive;
             }
 
+            var isHealthConfigured = entity.HealthCheckType != HealthCheckTypeEnum.None;
+            var hasMatchingHealth = isHealthConfigured && snapshot != null && snapshot.HealthCheckType == entity.HealthCheckType;
+            var effectiveAppHealthStatus = !isHealthConfigured
+                ? AppHealthProbeConsts.StatusNotConfigured
+                : (hasMatchingHealth
+                    ? snapshot!.AppHealthStatus
+                    : AppHealthProbeConsts.StatusUnknown);
+
             return new ServiceMonitorSnapshotDto
             {
                 ServiceId = entity.Id,
                 ServiceName = entity.ServiceName,
                 DisplayName = entity.DisplayName,
+                DeployMode = entity.DeployMode,
                 WorkDirectory = entity.WorkDirectory,
                 CurrentVersion = entity.CurrentVersion,
                 MonitorEnabled = entity.MonitorEnabled,
@@ -231,7 +393,12 @@ namespace Yi.Abp.Application.Services
                 LastCheckTime = effectiveCheckTime,
                 LastStatusChangedTime = snapshot?.LastStatusChangedTime,
                 LastError = useEntityStatus || !entity.MonitorEnabled ? null : snapshot!.LastError,
-                MonitorHeartbeatTime = snapshot?.MonitorHeartbeatTime ?? engineHeartbeat
+                MonitorHeartbeatTime = snapshot?.MonitorHeartbeatTime ?? engineHeartbeat,
+                HealthCheckType = entity.HealthCheckType,
+                AppHealthStatus = effectiveAppHealthStatus,
+                AppHealthLatencyMs = hasMatchingHealth ? snapshot!.AppHealthLatencyMs : null,
+                AppHealthMessage = hasMatchingHealth ? snapshot!.AppHealthMessage : null,
+                AppHealthCheckedAt = hasMatchingHealth ? snapshot!.AppHealthCheckedAt : null
             };
         }
     }

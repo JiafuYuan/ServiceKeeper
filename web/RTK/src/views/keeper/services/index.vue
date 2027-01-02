@@ -33,12 +33,14 @@ import {
   stopManagedService,
   restartManagedService,
   uninstallManagedService,
+  syncNssmConfig,
   refreshManagedServiceStatus,
   type ManagedServiceItem,
   type ManagedServiceFormModel,
   type NssmInfo,
   type ServiceStatus
 } from "@/api/keeper/service";
+import { probeHealth } from "@/api/keeper/monitor";
 
 import AddFill from "@iconify-icons/ri/add-circle-line";
 import Refresh from "@iconify-icons/ep/refresh";
@@ -112,7 +114,7 @@ const columns: TableColumnList = [
   { label: "主程序", prop: "executablePath", minWidth: 170, showOverflowTooltip: true },
   { label: "当前版本", prop: "currentVersion", width: 110, slot: "currentVersion" },
   { label: "最后巡检时间", prop: "lastCheckTime", width: 165, slot: "lastCheckTime" },
-  { label: "操作", fixed: "right", width: 490, slot: "operation" }
+  { label: "操作", fixed: "right", width: 560, slot: "operation" }
 ];
 
 async function loadNssmInfo() {
@@ -120,6 +122,8 @@ async function loadNssmInfo() {
   try {
     const res = await getNssmInfo();
     nssmInfo.value = res.data;
+  } catch {
+    /* 错误已由全局拦截器提示 */
   } finally {
     nssmLoading.value = false;
   }
@@ -137,6 +141,8 @@ async function onSearch() {
     const res = await getManagedServiceList(params);
     dataList.value = res.data.items;
     pagination.total = res.data.totalCount;
+  } catch {
+    /* 错误已由全局拦截器提示 */
   } finally {
     loading.value = false;
   }
@@ -213,6 +219,18 @@ function canUninstall(row: ManagedServiceItem): boolean {
   );
 }
 
+function canSyncNssmConfig(row: ManagedServiceItem): boolean {
+  return (
+    row.deployMode !== "WebDirectory" &&
+    Boolean(nssmInfo.value?.isAvailable) &&
+    isServiceInstalled(row)
+  );
+}
+
+function hasAppHealthCheck(row: ManagedServiceItem): boolean {
+  return Boolean(row.healthCheckType && row.healthCheckType !== "None");
+}
+
 function canDelete(row: ManagedServiceItem): boolean {
   if (row.deployMode === "WebDirectory") return true;
   return !isServiceInstalled(row);
@@ -241,6 +259,20 @@ function openDialog(mode: "新增" | "编辑" = "新增", row?: ManagedServiceIt
     healthCheckSeconds: row?.healthCheckSeconds ?? 15,
     autoRollbackOnFail: row?.autoRollbackOnFail ?? true,
     monitorEnabled: row?.monitorEnabled ?? true,
+    healthCheckType: row?.healthCheckType ?? "None",
+    healthCheckUrl: row?.healthCheckUrl ?? "",
+    healthCheckTcpHost: row?.healthCheckTcpHost ?? "127.0.0.1",
+    healthCheckTcpPort: row?.healthCheckTcpPort ?? null,
+    healthCheckTimeoutSeconds: row?.healthCheckTimeoutSeconds ?? 5,
+    healthCheckExpectedStatusCode: row?.healthCheckExpectedStatusCode ?? null,
+    maxBackupsToKeep: row?.maxBackupsToKeep ?? null,
+    environmentVariables: row?.environmentVariables?.length
+      ? row.environmentVariables.map(item => ({ ...item }))
+      : [],
+    startMode: row?.startMode ?? "Auto",
+    restartDelayMs: row?.restartDelayMs ?? 5000,
+    throttleSeconds: row?.throttleSeconds ?? 15,
+    exitAction: row?.exitAction ?? "Restart",
     currentVersion: row?.currentVersion ?? ""
   };
 
@@ -371,7 +403,8 @@ function openUpgradeDrawer(row: ManagedServiceItem) {
     preservePatterns: row.preservePatterns,
     autoRollbackOnFail: row.autoRollbackOnFail,
     stopTimeoutSeconds: row.stopTimeoutSeconds,
-    healthCheckSeconds: row.healthCheckSeconds
+    healthCheckSeconds: row.healthCheckSeconds,
+    healthCheckType: row.healthCheckType
   };
   upgradeDrawerVisible.value = true;
 }
@@ -382,7 +415,9 @@ function openRollbackDrawer(row: ManagedServiceItem) {
     serviceName: row.serviceName,
     deployMode: row.deployMode,
     displayName: row.displayName,
-    currentVersion: row.currentVersion
+    currentVersion: row.currentVersion,
+    healthCheckType: row.healthCheckType,
+    healthCheckSeconds: row.healthCheckSeconds
   };
   rollbackDrawerVisible.value = true;
 }
@@ -440,6 +475,32 @@ function handleUninstall(row: ManagedServiceItem) {
   );
 }
 
+function handleSyncNssmConfig(row: ManagedServiceItem) {
+  runControlAction(
+    row,
+    "同步 NSSM 配置",
+    () => syncNssmConfig(row.id),
+    `确定将「${row.serviceName}」当前的启动参数、环境变量、启动类型与重启退避策略同步至 NSSM 吗？同步完成后需重启服务生效。`,
+    "warning"
+  );
+}
+
+async function handleProbeHealth(row: ManagedServiceItem) {
+  rowActionLoading.value[row.id] = true;
+  try {
+    const res = await probeHealth(row.id);
+    const data = res.data;
+    message(
+      `「${row.serviceName}」探活${data.isHealthy ? "正常" : "异常"}（${data.latencyMs}ms）：${data.message}`,
+      { type: data.isHealthy ? "success" : "error" }
+    );
+  } catch {
+    /* 错误已由全局拦截器提示 */
+  } finally {
+    rowActionLoading.value[row.id] = false;
+  }
+}
+
 async function handleRefreshStatus(row: ManagedServiceItem) {
   rowActionLoading.value[row.id] = true;
   try {
@@ -447,6 +508,8 @@ async function handleRefreshStatus(row: ManagedServiceItem) {
     const label = statusConfig[res.data.lastKnownStatus]?.label ?? res.data.lastKnownStatus;
     message(`「${row.serviceName}」最新状态：${label}`, { type: "info" });
     await onSearch();
+  } catch {
+    /* 错误已由全局拦截器提示 */
   } finally {
     rowActionLoading.value[row.id] = false;
   }
@@ -729,6 +792,18 @@ onMounted(() => {
                   卸载
                 </el-button>
                 <el-button
+                  v-if="isServiceInstalled(row)"
+                  link
+                  type="primary"
+                  size="small"
+                  :loading="rowActionLoading[row.id]"
+                  :disabled="!canSyncNssmConfig(row)"
+                  title="将当前启动参数、环境变量与重启退避策略同步写入 NSSM"
+                  @click="handleSyncNssmConfig(row)"
+                >
+                  同步 NSSM 配置
+                </el-button>
+                <el-button
                   link
                   type="info"
                   size="small"
@@ -738,6 +813,17 @@ onMounted(() => {
                   刷新状态
                 </el-button>
               </template>
+              <el-button
+                v-if="hasAppHealthCheck(row)"
+                link
+                type="success"
+                size="small"
+                :loading="rowActionLoading[row.id]"
+                title="立即执行一次应用级健康检查探活"
+                @click="handleProbeHealth(row)"
+              >
+                探活
+              </el-button>
               <el-button
                 link
                 type="primary"

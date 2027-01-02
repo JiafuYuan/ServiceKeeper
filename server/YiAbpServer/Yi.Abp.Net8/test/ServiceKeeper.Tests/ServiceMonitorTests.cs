@@ -381,6 +381,157 @@ public class ServiceMonitorTests : IDisposable
     }
 
     [Fact]
+    public void MergeSnapshot_WhenHealthCheckTypeSwitchesBetweenHttpAndTcp_ClearsStaleHealthMessageAndLatency()
+    {
+        var now = DateTime.Now;
+        var entity = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "HealthSwitchSvc",
+            DisplayName = "探活切换测试",
+            WorkDirectory = _tempDir,
+            ExecutablePath = "app.exe",
+            MonitorEnabled = true,
+            LastKnownStatus = ServiceStatusEnum.Running,
+            HealthCheckType = HealthCheckTypeEnum.Tcp,
+            HealthCheckTcpHost = "127.0.0.1",
+            HealthCheckTcpPort = 8080
+        };
+
+        var staleHttpSnapshot = new ServiceMonitorSnapshot
+        {
+            ServiceId = entity.Id,
+            ServiceName = entity.ServiceName,
+            Status = ServiceStatusEnum.Running,
+            HealthCheckType = HealthCheckTypeEnum.Http,
+            AppHealthStatus = AppHealthProbeConsts.StatusHealthy,
+            AppHealthLatencyMs = 42,
+            AppHealthMessage = "HTTP 200 正常",
+            AppHealthCheckedAt = now.AddSeconds(-5)
+        };
+
+        // Http -> Tcp 切换后，绝不残留旧 HTTP 探活消息与耗时
+        var switchedToTcp = ServiceMonitorAppService.MergeSnapshot(entity, staleHttpSnapshot, now);
+        Assert.Equal(HealthCheckTypeEnum.Tcp, switchedToTcp.HealthCheckType);
+        Assert.Equal(AppHealthProbeConsts.StatusUnknown, switchedToTcp.AppHealthStatus);
+        Assert.Null(switchedToTcp.AppHealthLatencyMs);
+        Assert.Null(switchedToTcp.AppHealthMessage);
+        Assert.Null(switchedToTcp.AppHealthCheckedAt);
+
+        // 反向 Tcp -> Http 切换同样复位
+        entity.HealthCheckType = HealthCheckTypeEnum.Http;
+        var staleTcpSnapshot = new ServiceMonitorSnapshot
+        {
+            ServiceId = entity.Id,
+            ServiceName = entity.ServiceName,
+            Status = ServiceStatusEnum.Running,
+            HealthCheckType = HealthCheckTypeEnum.Tcp,
+            AppHealthStatus = AppHealthProbeConsts.StatusHealthy,
+            AppHealthLatencyMs = 9,
+            AppHealthMessage = "TCP 127.0.0.1:8080 连通",
+            AppHealthCheckedAt = now.AddSeconds(-3)
+        };
+
+        var switchedToHttp = ServiceMonitorAppService.MergeSnapshot(entity, staleTcpSnapshot, now);
+        Assert.Equal(HealthCheckTypeEnum.Http, switchedToHttp.HealthCheckType);
+        Assert.Equal(AppHealthProbeConsts.StatusUnknown, switchedToHttp.AppHealthStatus);
+        Assert.Null(switchedToHttp.AppHealthLatencyMs);
+        Assert.Null(switchedToHttp.AppHealthMessage);
+        Assert.Null(switchedToHttp.AppHealthCheckedAt);
+
+        // 匹配同类型时正常保留快照字段
+        var matchedHttp = ServiceMonitorAppService.MergeSnapshot(entity, staleHttpSnapshot, now);
+        Assert.Equal(AppHealthProbeConsts.StatusHealthy, matchedHttp.AppHealthStatus);
+        Assert.Equal(42, matchedHttp.AppHealthLatencyMs);
+        Assert.Equal("HTTP 200 正常", matchedHttp.AppHealthMessage);
+        Assert.Equal(staleHttpSnapshot.AppHealthCheckedAt, matchedHttp.AppHealthCheckedAt);
+    }
+
+    [Fact]
+    public async Task Poller_WhenHealthCheckTypeSwitchesInPassiveMode_ClearsStaleHealthFields()
+    {
+        var now = DateTime.Now;
+        var webSvc = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "WebPassiveSwitchSvc",
+            DisplayName = "Web 被动切换",
+            DeployMode = ServiceDeployModeEnum.WebDirectory,
+            WorkDirectory = _tempDir,
+            ExecutablePath = string.Empty,
+            StdoutLogPath = Path.Combine(_tempDir, "logs", "w_out.log"),
+            StderrLogPath = Path.Combine(_tempDir, "logs", "w_err.log"),
+            MonitorEnabled = false,
+            HealthCheckType = HealthCheckTypeEnum.Tcp,
+            HealthCheckTcpHost = "127.0.0.1",
+            HealthCheckTcpPort = 9000,
+            LastKnownStatus = ServiceStatusEnum.Unknown
+        };
+        var winSvc = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "WinPassiveSwitchSvc",
+            DisplayName = "Win 被动切换",
+            DeployMode = ServiceDeployModeEnum.WindowsService,
+            WorkDirectory = _tempDir,
+            ExecutablePath = "app.exe",
+            StdoutLogPath = Path.Combine(_tempDir, "logs", "s_out.log"),
+            StderrLogPath = Path.Combine(_tempDir, "logs", "s_err.log"),
+            MonitorEnabled = false,
+            HealthCheckType = HealthCheckTypeEnum.Http,
+            HealthCheckUrl = "http://127.0.0.1:9001/health",
+            LastKnownStatus = ServiceStatusEnum.Running
+        };
+        await _serviceRepo.InsertManyAsync(new List<ManagedServiceEntity> { webSvc, winSvc });
+
+        var store = new ServiceMonitorStore();
+        store.UpsertSnapshot(new ServiceMonitorSnapshot
+        {
+            ServiceId = webSvc.Id,
+            ServiceName = webSvc.ServiceName,
+            DeployMode = ServiceDeployModeEnum.WebDirectory,
+            HealthCheckType = HealthCheckTypeEnum.Http,
+            AppHealthStatus = AppHealthProbeConsts.StatusHealthy,
+            AppHealthLatencyMs = 55,
+            AppHealthMessage = "旧 HTTP 探活正常",
+            AppHealthCheckedAt = now.AddMinutes(-1)
+        });
+        store.UpsertSnapshot(new ServiceMonitorSnapshot
+        {
+            ServiceId = winSvc.Id,
+            ServiceName = winSvc.ServiceName,
+            DeployMode = ServiceDeployModeEnum.WindowsService,
+            HealthCheckType = HealthCheckTypeEnum.Tcp,
+            AppHealthStatus = AppHealthProbeConsts.StatusHealthy,
+            AppHealthLatencyMs = 15,
+            AppHealthMessage = "旧 TCP 探活正常",
+            AppHealthCheckedAt = now.AddMinutes(-1)
+        });
+
+        var fakeNssm = new DelegateNssmExecutor(_ => Task.FromResult(new NssmStatusResult { Status = ServiceStatusEnum.Running }));
+        var fakeInspector = new DelegateProcessInspector(_ => new ServiceProcessSnapshot());
+        using var sp = BuildServiceProvider(fakeNssm, fakeInspector);
+        var poller = new ServiceMonitorPoller(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            store,
+            NullLogger<ServiceMonitorPoller>.Instance);
+
+        var snapshots = await poller.PollAllAsync();
+        Assert.Equal(2, snapshots.Count);
+
+        var webSnap = Assert.Single(snapshots, s => s.ServiceId == webSvc.Id);
+        Assert.Equal(HealthCheckTypeEnum.Tcp, webSnap.HealthCheckType);
+        Assert.Equal(AppHealthProbeConsts.StatusUnknown, webSnap.AppHealthStatus);
+        Assert.Null(webSnap.AppHealthLatencyMs);
+        Assert.Null(webSnap.AppHealthMessage);
+        Assert.Null(webSnap.AppHealthCheckedAt);
+
+        var winSnap = Assert.Single(snapshots, s => s.ServiceId == winSvc.Id);
+        Assert.Equal(HealthCheckTypeEnum.Http, winSnap.HealthCheckType);
+        Assert.Equal(AppHealthProbeConsts.StatusUnknown, winSnap.AppHealthStatus);
+        Assert.Null(winSnap.AppHealthLatencyMs);
+        Assert.Null(winSnap.AppHealthMessage);
+        Assert.Null(winSnap.AppHealthCheckedAt);
+    }
+
+    [Fact]
     public async Task MenuPureDataSeed_IdempotentIncrementalUpgradeFromM1Database()
     {
         // 1. 模拟已有 M1 旧 SQLite 数据库（仅含“服务托管”/“服务管理”及 4 个 M1 按钮，以及 admin 角色）
@@ -555,6 +706,9 @@ public class ServiceMonitorTests : IDisposable
             => Task.FromResult(new NssmDetectResult { IsAvailable = true });
 
         public Task<NssmCommandResult> InstallAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+
+        public Task<NssmCommandResult> ApplyRuntimeConfigAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmCommandResult { IsSuccess = true });
 
         public Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default)

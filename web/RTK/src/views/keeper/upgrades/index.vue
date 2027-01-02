@@ -80,6 +80,18 @@ const detailDeployMode = computed(() => {
   );
 });
 
+const detailHealthCheckType = computed(() => {
+  if (activeProgress.value?.healthCheckType) {
+    return activeProgress.value.healthCheckType;
+  }
+  const svcId = activeDetail.value?.serviceId;
+  return services.value.find(s => s.id === svcId)?.healthCheckType ?? "None";
+});
+
+const detailSteps = computed(
+  () => activeProgress.value?.steps ?? activeDetail.value?.steps ?? []
+);
+
 const detailOperationType = computed<UpgradeOperationType>(
   () =>
     activeProgress.value?.operationType ??
@@ -88,22 +100,33 @@ const detailOperationType = computed<UpgradeOperationType>(
 );
 
 const detailStageDefinitions = computed(() =>
-  getUpgradeStageDefinitions(detailDeployMode.value, detailOperationType.value)
+  getUpgradeStageDefinitions(
+    detailDeployMode.value,
+    detailOperationType.value,
+    detailHealthCheckType.value,
+    detailSteps.value
+  )
 );
 
 const detailSkippedStagesNotice = computed(() =>
-  getSkippedStagesLabel(detailDeployMode.value)
+  getSkippedStagesLabel(
+    detailDeployMode.value,
+    detailHealthCheckType.value,
+    detailSteps.value
+  )
 );
 
 const detailActiveStepIndex = computed(() =>
   resolveUpgradeActiveStepIndex(
-    activeProgress.value,
+    activeProgress.value ?? activeDetail.value,
     detailStageDefinitions.value
   )
 );
 
 const detailStepStatus = computed<"process" | "finish" | "error" | "wait">(() =>
-  resolveUpgradeStepStatus(activeProgress.value?.status)
+  resolveUpgradeStepStatus(
+    activeProgress.value?.status ?? activeDetail.value?.status
+  )
 );
 
 const queryForm = reactive({
@@ -353,7 +376,8 @@ function openQuickUpgrade(serviceId?: string) {
     preservePatterns: svc.preservePatterns,
     autoRollbackOnFail: svc.autoRollbackOnFail,
     stopTimeoutSeconds: svc.stopTimeoutSeconds,
-    healthCheckSeconds: svc.healthCheckSeconds
+    healthCheckSeconds: svc.healthCheckSeconds,
+    healthCheckType: svc.healthCheckType
   };
   upgradeDrawerVisible.value = true;
 }
@@ -369,7 +393,9 @@ function openQuickRollback(serviceId?: string) {
     serviceName: svc.serviceName,
     deployMode: svc.deployMode,
     displayName: svc.displayName,
-    currentVersion: svc.currentVersion
+    currentVersion: svc.currentVersion,
+    healthCheckType: svc.healthCheckType,
+    healthCheckSeconds: svc.healthCheckSeconds
   };
   rollbackDrawerVisible.value = true;
 }

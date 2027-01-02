@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -7,6 +10,7 @@ using Volo.Abp;
 using Volo.Abp.DependencyInjection;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Shared.Enums;
+using Yi.Abp.Domain.Shared.Models;
 using Yi.Abp.Domain.Shared.Options;
 
 namespace Yi.Abp.Domain.Managers
@@ -23,10 +27,40 @@ namespace Yi.Abp.Domain.Managers
         public const int DefaultDetectTimeoutSeconds = 5;
         public const int DefaultControlTimeoutSeconds = 30;
         public const string DefaultRotateBytes = "10485760";
+        public const int MaxEnvironmentVariableCount = 100;
+        public const int MaxEnvironmentVariableValueLength = 4096;
+        public const int MinRestartDelayMs = 0;
+        public const int MaxRestartDelayMs = 300000;
+        public const int MinThrottleSeconds = 0;
+        public const int MaxThrottleSeconds = 3600;
+        public const string DefaultExitAction = "Restart";
 
         public static readonly Regex ServiceNameRegex = new(
             "^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        public static readonly Regex EnvVarKeyRegex = new(
+            "^[A-Za-z_][A-Za-z0-9_.-]{0,127}$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly string[] AllowedExitActions =
+        [
+            "Restart",
+            "Ignore",
+            "Exit",
+            "Suicide"
+        ];
+
+        private static readonly JsonSerializerOptions EnvJsonReadOptions = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        private static readonly JsonSerializerOptions EnvJsonWriteOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
 
         private static readonly Regex ErrorCode5Regex = new(
             @"(?:(?:error|code|err|错误|错误码)\s*[:：=]?\s*5\b|\(5\)|\[5\])",
@@ -159,6 +193,140 @@ namespace Yi.Abp.Domain.Managers
             {
                 throw new UserFriendlyException($"{fieldName} 包含非法路径字符。");
             }
+        }
+
+        public static string MapStartModeToNssmValue(ServiceStartModeEnum startMode)
+        {
+            return startMode switch
+            {
+                ServiceStartModeEnum.Auto => "SERVICE_AUTO_START",
+                ServiceStartModeEnum.DelayedAuto => "SERVICE_DELAYED_AUTO_START",
+                ServiceStartModeEnum.Demand => "SERVICE_DEMAND_START",
+                ServiceStartModeEnum.Disabled => "SERVICE_DISABLED",
+                _ => throw new UserFriendlyException($"不支持的 Windows 服务启动类型：{startMode}。")
+            };
+        }
+
+        public static string ValidateRestartPolicy(
+            ServiceStartModeEnum startMode,
+            int restartDelayMs,
+            int throttleSeconds,
+            string? exitAction)
+        {
+            _ = MapStartModeToNssmValue(startMode);
+
+            if (restartDelayMs < MinRestartDelayMs || restartDelayMs > MaxRestartDelayMs)
+            {
+                throw new UserFriendlyException(
+                    $"崩溃重启退避延迟 RestartDelayMs 必须在 {MinRestartDelayMs}~{MaxRestartDelayMs} 毫秒之间。");
+            }
+
+            if (throttleSeconds < MinThrottleSeconds || throttleSeconds > MaxThrottleSeconds)
+            {
+                throw new UserFriendlyException(
+                    $"异常节流时间 ThrottleSeconds 必须在 {MinThrottleSeconds}~{MaxThrottleSeconds} 秒之间。");
+            }
+
+            if (string.IsNullOrWhiteSpace(exitAction))
+            {
+                return DefaultExitAction;
+            }
+
+            var trimmedAction = exitAction.Trim();
+            var matched = AllowedExitActions.FirstOrDefault(a =>
+                string.Equals(a, trimmedAction, StringComparison.OrdinalIgnoreCase));
+            if (matched == null)
+            {
+                throw new UserFriendlyException(
+                    $"不支持的崩溃退出动作 \"{trimmedAction}\"，仅允许：{string.Join(" / ", AllowedExitActions)}。");
+            }
+
+            return matched;
+        }
+
+        public static List<ServiceEnvVarItem> ValidateEnvironmentVariables(IReadOnlyList<ServiceEnvVarItem>? items)
+        {
+            if (items == null || items.Count == 0)
+            {
+                return new List<ServiceEnvVarItem>();
+            }
+
+            if (items.Count > MaxEnvironmentVariableCount)
+            {
+                throw new UserFriendlyException($"单服务环境变量数量不能超过 {MaxEnvironmentVariableCount} 条。");
+            }
+
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var normalized = new List<ServiceEnvVarItem>(items.Count);
+
+            foreach (var item in items)
+            {
+                if (item == null)
+                {
+                    throw new UserFriendlyException("环境变量条目不能为空。");
+                }
+
+                var key = item.Key ?? string.Empty;
+                if (string.IsNullOrEmpty(key) || !EnvVarKeyRegex.IsMatch(key))
+                {
+                    throw new UserFriendlyException(
+                        $"环境变量名 \"{key}\" 格式不合法：须以字母或下划线开头，仅允许字母、数字、下划线(_)、点(.)与连字符(-)，长度 1~128 位，且不能包含等号、空白或控制字符。");
+                }
+
+                if (!seenKeys.Add(key))
+                {
+                    throw new UserFriendlyException($"环境变量名 \"{key}\" 重复（Windows 环境变量名不区分大小写）。");
+                }
+
+                var value = item.Value ?? string.Empty;
+                if (value.Length > MaxEnvironmentVariableValueLength)
+                {
+                    throw new UserFriendlyException(
+                        $"环境变量 \"{key}\" 的值长度超过上限（{MaxEnvironmentVariableValueLength} 字符）。");
+                }
+
+                if (value.IndexOfAny(['\0', '\r', '\n']) >= 0 || value.Any(char.IsControl))
+                {
+                    throw new UserFriendlyException(
+                        $"环境变量 \"{key}\" 的值不能包含回车、换行、空字符或其他控制字符。");
+                }
+
+                normalized.Add(new ServiceEnvVarItem
+                {
+                    Key = key,
+                    Value = value
+                });
+            }
+
+            return normalized;
+        }
+
+        public static List<ServiceEnvVarItem> ParseAndValidateEnvironmentVariablesJson(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return new List<ServiceEnvVarItem>();
+            }
+
+            List<ServiceEnvVarItem>? parsed;
+            try
+            {
+                parsed = JsonSerializer.Deserialize<List<ServiceEnvVarItem>>(json, EnvJsonReadOptions);
+            }
+            catch (Exception ex)
+            {
+                throw new UserFriendlyException($"环境变量 JSON 格式不合法：{ex.Message}");
+            }
+
+            return ValidateEnvironmentVariables(parsed);
+        }
+
+        public static string? SerializeEnvironmentVariables(IReadOnlyList<ServiceEnvVarItem>? items)
+        {
+            var normalized = ValidateEnvironmentVariables(items);
+            return normalized.Count == 0
+                ? null
+                : JsonSerializer.Serialize(normalized, EnvJsonWriteOptions);
         }
 
         /// <summary>
@@ -307,6 +475,14 @@ namespace Yi.Abp.Domain.Managers
 
             var stdoutPath = ResolveLogPath(service.StdoutLogPath, workDir, "stdout.log");
             var stderrPath = ResolveLogPath(service.StderrLogPath, workDir, "stderr.log");
+            var startModeValue = MapStartModeToNssmValue(service.StartMode);
+            var exitAction = ValidateRestartPolicy(
+                service.StartMode,
+                service.RestartDelayMs,
+                service.ThrottleSeconds,
+                service.ExitAction);
+            var envVars = ParseAndValidateEnvironmentVariablesJson(service.EnvironmentVariablesJson);
+            var throttleMs = (service.ThrottleSeconds * 1000L).ToString(CultureInfo.InvariantCulture);
 
             var commands = new List<IReadOnlyList<string>>
             {
@@ -333,6 +509,104 @@ namespace Yi.Abp.Domain.Managers
             commands.Add(new[] { "set", serviceName, "AppRotateFiles", "1" });
             commands.Add(new[] { "set", serviceName, "AppRotateOnline", "1" });
             commands.Add(new[] { "set", serviceName, "AppRotateBytes", DefaultRotateBytes });
+            commands.Add(new[] { "set", serviceName, "Start", startModeValue });
+            commands.Add(new[] { "set", serviceName, "AppExit", "Default", exitAction });
+            commands.Add(new[] { "set", serviceName, "AppRestartDelay", service.RestartDelayMs.ToString(CultureInfo.InvariantCulture) });
+            commands.Add(new[] { "set", serviceName, "AppThrottle", throttleMs });
+
+            if (envVars.Count > 0)
+            {
+                var envArgs = new List<string>(3 + envVars.Count)
+                {
+                    "set",
+                    serviceName,
+                    "AppEnvironmentExtra"
+                };
+                foreach (var kv in envVars)
+                {
+                    envArgs.Add($"{kv.Key}={kv.Value}");
+                }
+
+                commands.Add(envArgs);
+            }
+
+            return commands;
+        }
+
+        /// <summary>
+        /// 构造已安装服务运行期配置同步所需的全部 NSSM 参数列表序列（支持清空 AppParameters 与 AppEnvironmentExtra）。
+        /// </summary>
+        public static IReadOnlyList<IReadOnlyList<string>> BuildRuntimeConfigCommandArgLists(ManagedServiceEntity service)
+        {
+            ArgumentNullException.ThrowIfNull(service);
+
+            ValidateServiceName(service.ServiceName);
+            var serviceName = service.ServiceName.Trim();
+            var workDir = ValidateWorkDirectory(service.WorkDirectory);
+            var executablePath = ResolveExecutablePath(service);
+            var displayName = string.IsNullOrWhiteSpace(service.DisplayName)
+                ? serviceName
+                : service.DisplayName.Trim();
+            var description = string.IsNullOrWhiteSpace(service.Description)
+                ? null
+                : service.Description.Trim();
+            var arguments = string.IsNullOrWhiteSpace(service.Arguments)
+                ? null
+                : service.Arguments.Trim();
+
+            ValidateNoControlChars(displayName, "展示名称");
+            ValidateNoControlChars(description, "服务描述");
+            ValidateNoControlChars(arguments, "启动参数");
+
+            var stdoutPath = ResolveLogPath(service.StdoutLogPath, workDir, "stdout.log");
+            var stderrPath = ResolveLogPath(service.StderrLogPath, workDir, "stderr.log");
+            var startModeValue = MapStartModeToNssmValue(service.StartMode);
+            var exitAction = ValidateRestartPolicy(
+                service.StartMode,
+                service.RestartDelayMs,
+                service.ThrottleSeconds,
+                service.ExitAction);
+            var envVars = ParseAndValidateEnvironmentVariablesJson(service.EnvironmentVariablesJson);
+            var throttleMs = (service.ThrottleSeconds * 1000L).ToString(CultureInfo.InvariantCulture);
+
+            var commands = new List<IReadOnlyList<string>>
+            {
+                new[] { "set", serviceName, "DisplayName", displayName },
+                string.IsNullOrWhiteSpace(description)
+                    ? new[] { "reset", serviceName, "Description" }
+                    : new[] { "set", serviceName, "Description", description },
+                new[] { "set", serviceName, "AppDirectory", workDir },
+                new[] { "set", serviceName, "Application", executablePath },
+                string.IsNullOrWhiteSpace(arguments)
+                    ? new[] { "reset", serviceName, "AppParameters" }
+                    : new[] { "set", serviceName, "AppParameters", arguments },
+                new[] { "set", serviceName, "AppStdout", stdoutPath },
+                new[] { "set", serviceName, "AppStderr", stderrPath },
+                new[] { "set", serviceName, "Start", startModeValue },
+                new[] { "set", serviceName, "AppExit", "Default", exitAction },
+                new[] { "set", serviceName, "AppRestartDelay", service.RestartDelayMs.ToString(CultureInfo.InvariantCulture) },
+                new[] { "set", serviceName, "AppThrottle", throttleMs }
+            };
+
+            if (envVars.Count > 0)
+            {
+                var envArgs = new List<string>(3 + envVars.Count)
+                {
+                    "set",
+                    serviceName,
+                    "AppEnvironmentExtra"
+                };
+                foreach (var kv in envVars)
+                {
+                    envArgs.Add($"{kv.Key}={kv.Value}");
+                }
+
+                commands.Add(envArgs);
+            }
+            else
+            {
+                commands.Add(new[] { "reset", serviceName, "AppEnvironmentExtra" });
+            }
 
             return commands;
         }
@@ -643,6 +917,63 @@ namespace Yi.Abp.Domain.Managers
                 IsSuccess = true,
                 ExitCode = 0,
                 CommandDisplay = lastResult?.CommandDisplay ?? $"nssm install {service.ServiceName}",
+                StandardOutput = combinedOut.ToString().Trim(),
+                StandardError = combinedErr.ToString().Trim(),
+                ErrorMessage = string.Empty
+            };
+        }
+
+        public async Task<NssmCommandResult> ApplyRuntimeConfigAsync(
+            ManagedServiceEntity service,
+            CancellationToken cancellationToken = default)
+        {
+            var commands = BuildRuntimeConfigCommandArgLists(service);
+            var nssmPath = RequireNssmPath();
+
+            // 执行前确保 stdout / stderr 父目录存在
+            var workDir = ValidateWorkDirectory(service.WorkDirectory);
+            EnsureParentDirectory(ResolveLogPath(service.StdoutLogPath, workDir, "stdout.log"));
+            EnsureParentDirectory(ResolveLogPath(service.StderrLogPath, workDir, "stderr.log"));
+
+            var combinedOut = new StringBuilder();
+            var combinedErr = new StringBuilder();
+            var timeout = TimeSpan.FromSeconds(Math.Max(DefaultControlTimeoutSeconds, _options.DefaultStopTimeoutSeconds));
+
+            NssmCommandResult? lastResult = null;
+            foreach (var argList in commands)
+            {
+                lastResult = await ExecuteProcessAsync(nssmPath, argList, timeout, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(lastResult.StandardOutput))
+                {
+                    combinedOut.AppendLine(lastResult.StandardOutput);
+                }
+
+                if (!string.IsNullOrWhiteSpace(lastResult.StandardError))
+                {
+                    combinedErr.AppendLine(lastResult.StandardError);
+                }
+
+                if (!lastResult.IsSuccess)
+                {
+                    return new NssmCommandResult
+                    {
+                        IsSuccess = false,
+                        ExitCode = lastResult.ExitCode,
+                        CommandDisplay = lastResult.CommandDisplay,
+                        StandardOutput = combinedOut.ToString().Trim(),
+                        StandardError = combinedErr.ToString().Trim(),
+                        ErrorMessage = string.IsNullOrWhiteSpace(lastResult.ErrorMessage)
+                            ? $"同步 NSSM 运行配置失败：{lastResult.CommandDisplay}"
+                            : lastResult.ErrorMessage
+                    };
+                }
+            }
+
+            return new NssmCommandResult
+            {
+                IsSuccess = true,
+                ExitCode = 0,
+                CommandDisplay = lastResult?.CommandDisplay ?? $"nssm set {service.ServiceName}",
                 StandardOutput = combinedOut.ToString().Trim(),
                 StandardError = combinedErr.ToString().Trim(),
                 ErrorMessage = string.Empty

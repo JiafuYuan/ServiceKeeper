@@ -1,6 +1,59 @@
 namespace Yi.Abp.Domain.Shared.Options
 {
     /// <summary>
+    /// 备份与审计日志自动轮转清理策略配置（绑定 appsettings.json 中的 "ServiceKeeper:Retention" 节）
+    /// </summary>
+    public class RetentionOptions
+    {
+        /// <summary>
+        /// 是否启用定时自动清理
+        /// </summary>
+        public bool Enabled { get; set; } = true;
+
+        /// <summary>
+        /// 定时清理执行间隔（小时，范围 1~168，默认 6）
+        /// </summary>
+        public int CleanupIntervalHours { get; set; } = 6;
+
+        /// <summary>
+        /// 单服务保留的最大日期备份份数（默认 10；0 表示不按数量限制）
+        /// </summary>
+        public int MaxBackupsPerService { get; set; } = 10;
+
+        /// <summary>
+        /// 单服务至少保留的最近有效备份底线（默认 1，防止误删全部回滚基线）
+        /// </summary>
+        public int MinBackupsToKeep { get; set; } = 1;
+
+        /// <summary>
+        /// 日期备份保留天数（默认 30；0 表示不按天数限制）
+        /// </summary>
+        public int BackupRetentionDays { get; set; } = 30;
+
+        /// <summary>
+        /// 升级/回滚审计日志保留天数（仅清理终态记录，默认 90；0 表示不清理）
+        /// </summary>
+        public int UpgradeLogRetentionDays { get; set; } = 90;
+
+        /// <summary>
+        /// 告警通知记录保留天数（默认 30；0 表示不清理）
+        /// </summary>
+        public int NotificationRecordRetentionDays { get; set; } = 30;
+
+        public int GetEffectiveCleanupIntervalHours() => Math.Clamp(CleanupIntervalHours, 1, 168);
+
+        public int GetEffectiveMaxBackupsPerService() => Math.Max(0, MaxBackupsPerService);
+
+        public int GetEffectiveMinBackupsToKeep() => Math.Max(1, MinBackupsToKeep);
+
+        public int GetEffectiveBackupRetentionDays() => Math.Max(0, BackupRetentionDays);
+
+        public int GetEffectiveUpgradeLogRetentionDays() => Math.Max(0, UpgradeLogRetentionDays);
+
+        public int GetEffectiveNotificationRecordRetentionDays() => Math.Max(0, NotificationRecordRetentionDays);
+    }
+
+    /// <summary>
     /// ServiceKeeper 运行期配置项（绑定 appsettings.json 中的 "ServiceKeeper" 节）
     /// 所有相对路径默认基于 AppContext.BaseDirectory 解析，避免 Windows Service 工作目录漂移。
     /// </summary>
@@ -73,6 +126,11 @@ namespace Yi.Abp.Domain.Shared.Options
         /// 支持绝对路径或相对 AppContext.BaseDirectory 的路径。
         /// </summary>
         public List<string> AllowedLogRoots { get; set; } = new();
+
+        /// <summary>
+        /// 备份与审计日志自动轮转清理策略
+        /// </summary>
+        public RetentionOptions Retention { get; set; } = new();
 
         public string GetDataRootPath(string? baseDirectory = null)
             => ResolvePath(DataRootDir, "data", baseDirectory);

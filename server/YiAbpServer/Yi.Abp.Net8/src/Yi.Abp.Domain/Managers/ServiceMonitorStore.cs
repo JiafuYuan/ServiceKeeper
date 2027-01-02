@@ -15,6 +15,8 @@ namespace Yi.Abp.Domain.Managers
 
         public string DisplayName { get; set; } = string.Empty;
 
+        public ServiceDeployModeEnum DeployMode { get; set; } = ServiceDeployModeEnum.WindowsService;
+
         public bool MonitorEnabled { get; set; } = true;
 
         public ServiceStatusEnum Status { get; set; } = ServiceStatusEnum.Unknown;
@@ -37,6 +39,16 @@ namespace Yi.Abp.Domain.Managers
 
         public DateTime? MonitorHeartbeatTime { get; set; }
 
+        public HealthCheckTypeEnum HealthCheckType { get; set; } = HealthCheckTypeEnum.None;
+
+        public string AppHealthStatus { get; set; } = AppHealthProbeConsts.StatusNotConfigured;
+
+        public long? AppHealthLatencyMs { get; set; }
+
+        public string? AppHealthMessage { get; set; }
+
+        public DateTime? AppHealthCheckedAt { get; set; }
+
         public ServiceMonitorSnapshot Clone()
         {
             return new ServiceMonitorSnapshot
@@ -44,6 +56,7 @@ namespace Yi.Abp.Domain.Managers
                 ServiceId = ServiceId,
                 ServiceName = ServiceName,
                 DisplayName = DisplayName,
+                DeployMode = DeployMode,
                 MonitorEnabled = MonitorEnabled,
                 Status = Status,
                 PreviousStatus = PreviousStatus,
@@ -54,7 +67,12 @@ namespace Yi.Abp.Domain.Managers
                 LastCheckTime = LastCheckTime,
                 LastStatusChangedTime = LastStatusChangedTime,
                 LastError = LastError,
-                MonitorHeartbeatTime = MonitorHeartbeatTime
+                MonitorHeartbeatTime = MonitorHeartbeatTime,
+                HealthCheckType = HealthCheckType,
+                AppHealthStatus = AppHealthStatus,
+                AppHealthLatencyMs = AppHealthLatencyMs,
+                AppHealthMessage = AppHealthMessage,
+                AppHealthCheckedAt = AppHealthCheckedAt
             };
         }
     }

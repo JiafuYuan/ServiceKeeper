@@ -5,6 +5,7 @@ import { message } from "@/utils/message";
 import PreservePickerDialog from "./PreservePickerDialog.vue";
 import {
   updateManagedServicePreservePatterns,
+  type HealthCheckType,
   type ServiceDeployMode
 } from "@/api/keeper/service";
 import {
@@ -30,6 +31,7 @@ export interface UpgradeDrawerServiceTarget {
   autoRollbackOnFail?: boolean;
   stopTimeoutSeconds?: number;
   healthCheckSeconds?: number;
+  healthCheckType?: HealthCheckType;
 }
 
 const props = defineProps<{
@@ -87,15 +89,28 @@ const effectiveDeployMode = computed(
     "WindowsService"
 );
 
+const effectiveHealthCheckType = computed<HealthCheckType>(
+  () =>
+    progressInfo.value?.healthCheckType ??
+    props.service?.healthCheckType ??
+    "None"
+);
+
 const stageDefinitions = computed(() =>
   getUpgradeStageDefinitions(
     effectiveDeployMode.value,
-    progressInfo.value?.operationType ?? "Upgrade"
+    progressInfo.value?.operationType ?? "Upgrade",
+    effectiveHealthCheckType.value,
+    progressInfo.value?.steps
   )
 );
 
 const skippedStagesNotice = computed(() =>
-  getSkippedStagesLabel(effectiveDeployMode.value)
+  getSkippedStagesLabel(
+    effectiveDeployMode.value,
+    effectiveHealthCheckType.value,
+    progressInfo.value?.steps
+  )
 );
 
 const activeStepIndex = computed(() =>
@@ -296,7 +311,9 @@ async function handleExecuteUpgrade() {
     ? "【增量覆盖：不删除老目录其他文件】"
     : "【镜像替换：受白名单保护】";
   const flowTip = isWebDirectory.value
-    ? `将依次执行日期备份与目录文件替换${modeTip}（纯目录发布，跳过停服/启服）。`
+    ? effectiveHealthCheckType.value !== "None"
+      ? `将依次执行日期备份、目录文件替换${modeTip}与应用级健康观察（跳过停服/启服）。`
+      : `将依次执行日期备份与目录文件替换${modeTip}（纯目录发布，跳过停服/启服）。`
     : `将依次执行停服、日期备份、目录文件部署${modeTip}、启动与健康观察。`;
   const rollbackTip = autoRollbackOnFail.value
     ? "失败时将自动回滚至本次日期备份。"
@@ -330,19 +347,24 @@ async function handleExecuteUpgrade() {
     });
 
     const accepted = res.data;
+    const svcHealthCheckType: HealthCheckType =
+      props.service.healthCheckType ?? "None";
+    const initialHealthCheckSeconds =
+      isWebDirectory.value && svcHealthCheckType === "None"
+        ? 0
+        : (props.service.healthCheckSeconds ?? 15);
     progressInfo.value = {
       upgradeLogId: accepted.upgradeLogId,
       serviceId: accepted.serviceId,
       serviceName: accepted.serviceName,
       deployMode: props.service.deployMode ?? "WindowsService",
+      healthCheckType: svcHealthCheckType,
       operationType: accepted.operationType,
       status: accepted.status,
       isTerminal: false,
       currentStageIndex: 0,
       totalStages: stageDefinitions.value.length,
-      healthCheckSeconds: isWebDirectory.value
-        ? 0
-        : (props.service.healthCheckSeconds ?? 15),
+      healthCheckSeconds: initialHealthCheckSeconds,
       healthCheckRemainingSeconds: null,
       autoRolledBack: false,
       durationMs: 0,
@@ -416,14 +438,27 @@ onDeactivated(() => {
         <el-descriptions-item label="当前版本">
           {{ service.currentVersion || "-" }}
         </el-descriptions-item>
-        <template v-if="!isWebDirectory">
-          <el-descriptions-item label="停服超时">
-            {{ service.stopTimeoutSeconds ?? 30 }} 秒
-          </el-descriptions-item>
-          <el-descriptions-item label="健康观察窗口">
-            {{ service.healthCheckSeconds ?? 15 }} 秒
-          </el-descriptions-item>
-        </template>
+        <el-descriptions-item v-if="!isWebDirectory" label="停服超时">
+          {{ service.stopTimeoutSeconds ?? 30 }} 秒
+        </el-descriptions-item>
+        <el-descriptions-item
+          v-if="
+            !isWebDirectory ||
+            (service.healthCheckType && service.healthCheckType !== 'None')
+          "
+          label="健康观察窗口"
+        >
+          {{ service.healthCheckSeconds ?? 15 }} 秒
+          <el-tag
+            v-if="service.healthCheckType && service.healthCheckType !== 'None'"
+            size="small"
+            type="success"
+            effect="plain"
+            class="ml-1.5"
+          >
+            {{ service.healthCheckType }} 探活
+          </el-tag>
+        </el-descriptions-item>
       </el-descriptions>
 
       <!-- 保留白名单预览与可视化选择 -->

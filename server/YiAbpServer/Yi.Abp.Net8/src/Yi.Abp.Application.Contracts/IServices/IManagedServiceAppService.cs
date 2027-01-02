@@ -32,6 +32,8 @@ namespace Yi.Abp.Application.Contracts.IServices
 
         Task<ServiceControlResultDto> UninstallAsync(Guid id);
 
+        Task<ServiceControlResultDto> SyncNssmConfigAsync(Guid id);
+
         Task<ManagedServiceDto> RefreshStatusAsync(Guid id);
 
         Task<ManagedServiceDto> UpdatePreservePatternsAsync(Guid id, UpdatePreservePatternsInput input);

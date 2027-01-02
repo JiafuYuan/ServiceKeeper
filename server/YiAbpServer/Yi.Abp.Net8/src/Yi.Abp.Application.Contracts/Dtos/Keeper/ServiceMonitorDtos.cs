@@ -27,6 +27,8 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public string DisplayName { get; set; } = string.Empty;
 
+        public ServiceDeployModeEnum DeployMode { get; set; } = ServiceDeployModeEnum.WindowsService;
+
         public string WorkDirectory { get; set; } = string.Empty;
 
         public string? CurrentVersion { get; set; }
@@ -52,6 +54,84 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
         public string? LastError { get; set; }
 
         public DateTime? MonitorHeartbeatTime { get; set; }
+
+        public HealthCheckTypeEnum HealthCheckType { get; set; } = HealthCheckTypeEnum.None;
+
+        public string AppHealthStatus { get; set; } = "NotConfigured";
+
+        public long? AppHealthLatencyMs { get; set; }
+
+        public string? AppHealthMessage { get; set; }
+
+        public DateTime? AppHealthCheckedAt { get; set; }
+    }
+
+    public class AppHealthProbeResultDto
+    {
+        public Guid ServiceId { get; set; }
+
+        public string ServiceName { get; set; } = string.Empty;
+
+        public HealthCheckTypeEnum HealthCheckType { get; set; } = HealthCheckTypeEnum.None;
+
+        public bool Enabled { get; set; }
+
+        public bool IsHealthy { get; set; }
+
+        public string AppHealthStatus { get; set; } = "NotConfigured";
+
+        public long LatencyMs { get; set; }
+
+        public int? StatusCode { get; set; }
+
+        public string Message { get; set; } = string.Empty;
+
+        public DateTime CheckedAt { get; set; }
+    }
+
+    public class RetentionPolicyDto
+    {
+        public bool Enabled { get; set; }
+
+        public int CleanupIntervalHours { get; set; }
+
+        public int MaxBackupsPerService { get; set; }
+
+        public int MinBackupsToKeep { get; set; }
+
+        public int BackupRetentionDays { get; set; }
+
+        public int UpgradeLogRetentionDays { get; set; }
+
+        public int NotificationRecordRetentionDays { get; set; }
+    }
+
+    public class RetentionCleanupRunDto
+    {
+        public DateTime ExecutedAt { get; set; }
+
+        public long DurationMs { get; set; }
+
+        public bool IsSuccess { get; set; }
+
+        public int DeletedBackupCount { get; set; }
+
+        public long FreedBytes { get; set; }
+
+        public int SkippedLockedServiceCount { get; set; }
+
+        public int DeletedUpgradeLogCount { get; set; }
+
+        public int DeletedNotificationRecordCount { get; set; }
+
+        public string? ErrorMessage { get; set; }
+    }
+
+    public class RetentionSummaryDto
+    {
+        public RetentionPolicyDto Policy { get; set; } = new();
+
+        public RetentionCleanupRunDto? LastRun { get; set; }
     }
 
     public class MonitorOverviewDto

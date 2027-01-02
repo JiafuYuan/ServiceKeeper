@@ -152,6 +152,78 @@ namespace Yi.Abp.Domain.Entities
         public bool MonitorEnabled { get; set; } = true;
 
         /// <summary>
+        /// 应用级健康检查类型（None / Http / Tcp）
+        /// </summary>
+        [SugarColumn(DefaultValue = "0")]
+        public HealthCheckTypeEnum HealthCheckType { get; set; } = HealthCheckTypeEnum.None;
+
+        /// <summary>
+        /// HTTP/HTTPS 探活目标地址
+        /// </summary>
+        [SugarColumn(Length = 500, IsNullable = true)]
+        public string? HealthCheckUrl { get; set; }
+
+        /// <summary>
+        /// TCP 探活目标主机（默认 127.0.0.1）
+        /// </summary>
+        [SugarColumn(Length = 128, IsNullable = true)]
+        public string? HealthCheckTcpHost { get; set; }
+
+        /// <summary>
+        /// TCP 探活目标端口（1~65535）
+        /// </summary>
+        [SugarColumn(IsNullable = true)]
+        public int? HealthCheckTcpPort { get; set; }
+
+        /// <summary>
+        /// 单次应用级探活超时时间（秒，范围 1~30，默认 5）
+        /// </summary>
+        [SugarColumn(DefaultValue = "5")]
+        public int HealthCheckTimeoutSeconds { get; set; } = 5;
+
+        /// <summary>
+        /// HTTP 探活预期状态码（为空表示任意 2xx 均健康，有值需在 100~599）
+        /// </summary>
+        [SugarColumn(IsNullable = true)]
+        public int? HealthCheckExpectedStatusCode { get; set; }
+
+        /// <summary>
+        /// 单服务保留的最大备份份数覆盖（范围 1~1000，为空时继承全局 Retention.MaxBackupsPerService）
+        /// </summary>
+        [SugarColumn(IsNullable = true)]
+        public int? MaxBackupsToKeep { get; set; }
+
+        /// <summary>
+        /// NSSM 环境变量 JSON（List&lt;ServiceEnvVarItem&gt;）
+        /// </summary>
+        [SugarColumn(ColumnDataType = StaticConfig.CodeFirst_BigString, IsNullable = true)]
+        public string? EnvironmentVariablesJson { get; set; }
+
+        /// <summary>
+        /// NSSM Windows 服务启动类型（Auto / DelayedAuto / Demand / Disabled）
+        /// </summary>
+        [SugarColumn(DefaultValue = "0")]
+        public ServiceStartModeEnum StartMode { get; set; } = ServiceStartModeEnum.Auto;
+
+        /// <summary>
+        /// NSSM 崩溃重启退避延迟（毫秒，对应 AppRestartDelay，范围 0~300000，默认 5000）
+        /// </summary>
+        [SugarColumn(DefaultValue = "5000")]
+        public int RestartDelayMs { get; set; } = 5000;
+
+        /// <summary>
+        /// NSSM 异常节流时间（秒，传给 AppThrottle 时换算为毫秒 ThrottleSeconds * 1000，范围 0~3600，默认 15）
+        /// </summary>
+        [SugarColumn(DefaultValue = "15")]
+        public int ThrottleSeconds { get; set; } = 15;
+
+        /// <summary>
+        /// NSSM 进程默认退出动作（白名单：Restart / Ignore / Exit / Suicide，默认 Restart）
+        /// </summary>
+        [SugarColumn(Length = 32, IsNullable = true)]
+        public string? ExitAction { get; set; } = "Restart";
+
+        /// <summary>
         /// 当前版本号
         /// </summary>
         [SugarColumn(Length = 64, IsNullable = true)]

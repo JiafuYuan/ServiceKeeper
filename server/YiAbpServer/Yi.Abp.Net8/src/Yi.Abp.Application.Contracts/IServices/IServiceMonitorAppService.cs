@@ -19,5 +19,11 @@ namespace Yi.Abp.Application.Contracts.IServices
             string stream = "stdout",
             int tailLines = 200,
             long? offset = null);
+
+        Task<AppHealthProbeResultDto> ProbeHealthAsync(Guid serviceId);
+
+        Task<RetentionSummaryDto> GetRetentionSummaryAsync();
+
+        Task<RetentionCleanupRunDto> RunRetentionCleanupAsync(CancellationToken cancellationToken = default);
     }
 }

@@ -378,6 +378,9 @@ public class BootstrapServiceCreationTests : IDisposable
             return Task.FromResult(new NssmCommandResult { IsSuccess = true });
         }
 
+        public Task<NssmCommandResult> ApplyRuntimeConfigAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+
         public Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmCommandResult { IsSuccess = true });
 

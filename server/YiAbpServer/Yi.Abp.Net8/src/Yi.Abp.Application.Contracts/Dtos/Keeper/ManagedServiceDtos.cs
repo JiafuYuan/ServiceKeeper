@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using Yi.Abp.Domain.Shared.Enums;
+using Yi.Abp.Domain.Shared.Models;
 
 namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 {
@@ -39,6 +40,32 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
         public bool AutoRollbackOnFail { get; set; }
 
         public bool MonitorEnabled { get; set; }
+
+        public HealthCheckTypeEnum HealthCheckType { get; set; } = HealthCheckTypeEnum.None;
+
+        public string? HealthCheckUrl { get; set; }
+
+        public string? HealthCheckTcpHost { get; set; }
+
+        public int? HealthCheckTcpPort { get; set; }
+
+        public int HealthCheckTimeoutSeconds { get; set; } = 5;
+
+        public int? HealthCheckExpectedStatusCode { get; set; }
+
+        public int? MaxBackupsToKeep { get; set; }
+
+        public string? EnvironmentVariablesJson { get; set; }
+
+        public List<ServiceEnvVarItem> EnvironmentVariables { get; set; } = new();
+
+        public ServiceStartModeEnum StartMode { get; set; } = ServiceStartModeEnum.Auto;
+
+        public int RestartDelayMs { get; set; } = 5000;
+
+        public int ThrottleSeconds { get; set; } = 15;
+
+        public string ExitAction { get; set; } = "Restart";
 
         public string? CurrentVersion { get; set; }
 
@@ -120,6 +147,41 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
         public bool AutoRollbackOnFail { get; set; } = true;
 
         public bool MonitorEnabled { get; set; } = true;
+
+        public HealthCheckTypeEnum HealthCheckType { get; set; } = HealthCheckTypeEnum.None;
+
+        [StringLength(500)]
+        public string? HealthCheckUrl { get; set; }
+
+        [StringLength(128)]
+        public string? HealthCheckTcpHost { get; set; }
+
+        [Range(1, 65535, ErrorMessage = "TCP 探活端口范围 1~65535")]
+        public int? HealthCheckTcpPort { get; set; }
+
+        [Range(1, 30, ErrorMessage = "应用级探活超时范围 1~30 秒")]
+        public int HealthCheckTimeoutSeconds { get; set; } = 5;
+
+        [Range(100, 599, ErrorMessage = "HTTP 预期状态码范围 100~599")]
+        public int? HealthCheckExpectedStatusCode { get; set; }
+
+        [Range(1, 1000, ErrorMessage = "单服务保留备份上限范围 1~1000")]
+        public int? MaxBackupsToKeep { get; set; }
+
+        public List<ServiceEnvVarItem>? EnvironmentVariables { get; set; }
+
+        public string? EnvironmentVariablesJson { get; set; }
+
+        public ServiceStartModeEnum StartMode { get; set; } = ServiceStartModeEnum.Auto;
+
+        [Range(0, 300000, ErrorMessage = "崩溃重启退避延迟范围 0~300000 毫秒")]
+        public int RestartDelayMs { get; set; } = 5000;
+
+        [Range(0, 3600, ErrorMessage = "异常节流秒数范围 0~3600 秒")]
+        public int ThrottleSeconds { get; set; } = 15;
+
+        [StringLength(32)]
+        public string? ExitAction { get; set; } = "Restart";
 
         [StringLength(64)]
         public string? CurrentVersion { get; set; }

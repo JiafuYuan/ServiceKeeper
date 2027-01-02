@@ -17,6 +17,7 @@ using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Managers;
 using Yi.Abp.Domain.Shared.Consts;
 using Yi.Abp.Domain.Shared.Enums;
+using Yi.Abp.Domain.Shared.Models;
 using Yi.Abp.Domain.Shared.Options;
 using Yi.Framework.Rbac.Domain.Authorization;
 using Yi.Framework.SqlSugarCore.Abstractions;
@@ -150,7 +151,7 @@ namespace Yi.Abp.Application.Services
         public async Task<ManagedServiceDto> CreateAsync([FromBody] ManagedServiceCreateUpdateInput input)
         {
             var serviceName = (input.ServiceName ?? string.Empty).Trim();
-            ValidateInput(input, serviceName);
+            var validated = ValidateInput(input, serviceName);
 
             var normalizedName = ManagedServiceEntity.NormalizeServiceName(serviceName);
             var workDir = input.WorkDirectory.Trim();
@@ -161,6 +162,7 @@ namespace Yi.Abp.Application.Services
             var preserveJson = NormalizePreservePatternsJson(input.PreservePatterns, input.PreservePatternsJson);
 
             var isWebDir = input.DeployMode == ServiceDeployModeEnum.WebDirectory;
+            var allowMonitor = !isWebDir || validated.HealthCheck.HealthCheckType != HealthCheckTypeEnum.None;
             var entity = new ManagedServiceEntity(_guidGenerator.Create())
             {
                 ServiceName = serviceName,
@@ -176,7 +178,19 @@ namespace Yi.Abp.Application.Services
                 StopTimeoutSeconds = input.StopTimeoutSeconds > 0 ? input.StopTimeoutSeconds : _options.DefaultStopTimeoutSeconds,
                 HealthCheckSeconds = input.HealthCheckSeconds > 0 ? input.HealthCheckSeconds : _options.DefaultHealthCheckSeconds,
                 AutoRollbackOnFail = input.AutoRollbackOnFail,
-                MonitorEnabled = !isWebDir && input.MonitorEnabled,
+                MonitorEnabled = allowMonitor && input.MonitorEnabled,
+                HealthCheckType = validated.HealthCheck.HealthCheckType,
+                HealthCheckUrl = validated.HealthCheck.HealthCheckUrl,
+                HealthCheckTcpHost = validated.HealthCheck.HealthCheckTcpHost,
+                HealthCheckTcpPort = validated.HealthCheck.HealthCheckTcpPort,
+                HealthCheckTimeoutSeconds = validated.HealthCheck.HealthCheckTimeoutSeconds,
+                HealthCheckExpectedStatusCode = validated.HealthCheck.HealthCheckExpectedStatusCode,
+                MaxBackupsToKeep = validated.MaxBackupsToKeep,
+                EnvironmentVariablesJson = isWebDir ? null : validated.EnvironmentVariablesJson,
+                StartMode = isWebDir ? ServiceStartModeEnum.Auto : input.StartMode,
+                RestartDelayMs = isWebDir ? 5000 : input.RestartDelayMs,
+                ThrottleSeconds = isWebDir ? 15 : input.ThrottleSeconds,
+                ExitAction = isWebDir ? NssmExecutor.DefaultExitAction : validated.ExitAction,
                 CurrentVersion = string.IsNullOrWhiteSpace(input.CurrentVersion) ? null : input.CurrentVersion.Trim(),
                 LastKnownStatus = isWebDir ? ServiceStatusEnum.Unknown : ServiceStatusEnum.NotInstalled,
                 CreationTime = DateTime.Now,
@@ -215,7 +229,7 @@ namespace Yi.Abp.Application.Services
         {
             var entity = await GetRequiredEntityAsync(id);
             var newServiceName = (input.ServiceName ?? string.Empty).Trim();
-            ValidateInput(input, newServiceName);
+            var validated = ValidateInput(input, newServiceName);
 
             var isExactNameChanged = !string.Equals(entity.ServiceName, newServiceName, StringComparison.Ordinal);
             var isDifferentServiceName = !string.Equals(entity.ServiceName, newServiceName, StringComparison.OrdinalIgnoreCase);
@@ -237,6 +251,7 @@ namespace Yi.Abp.Application.Services
             }
 
             var isWebDir = input.DeployMode == ServiceDeployModeEnum.WebDirectory;
+            var allowMonitor = !isWebDir || validated.HealthCheck.HealthCheckType != HealthCheckTypeEnum.None;
             var workDir = input.WorkDirectory.Trim();
             _ = _pathGuard.ResolveAndGuardLogPath(workDir, input.StdoutLogPath, "stdout.log");
             _ = _pathGuard.ResolveAndGuardLogPath(workDir, input.StderrLogPath, "stderr.log");
@@ -252,7 +267,19 @@ namespace Yi.Abp.Application.Services
             entity.StopTimeoutSeconds = input.StopTimeoutSeconds > 0 ? input.StopTimeoutSeconds : _options.DefaultStopTimeoutSeconds;
             entity.HealthCheckSeconds = input.HealthCheckSeconds > 0 ? input.HealthCheckSeconds : _options.DefaultHealthCheckSeconds;
             entity.AutoRollbackOnFail = input.AutoRollbackOnFail;
-            entity.MonitorEnabled = !isWebDir && input.MonitorEnabled;
+            entity.MonitorEnabled = allowMonitor && input.MonitorEnabled;
+            entity.HealthCheckType = validated.HealthCheck.HealthCheckType;
+            entity.HealthCheckUrl = validated.HealthCheck.HealthCheckUrl;
+            entity.HealthCheckTcpHost = validated.HealthCheck.HealthCheckTcpHost;
+            entity.HealthCheckTcpPort = validated.HealthCheck.HealthCheckTcpPort;
+            entity.HealthCheckTimeoutSeconds = validated.HealthCheck.HealthCheckTimeoutSeconds;
+            entity.HealthCheckExpectedStatusCode = validated.HealthCheck.HealthCheckExpectedStatusCode;
+            entity.MaxBackupsToKeep = validated.MaxBackupsToKeep;
+            entity.EnvironmentVariablesJson = isWebDir ? null : validated.EnvironmentVariablesJson;
+            entity.StartMode = isWebDir ? ServiceStartModeEnum.Auto : input.StartMode;
+            entity.RestartDelayMs = isWebDir ? 5000 : input.RestartDelayMs;
+            entity.ThrottleSeconds = isWebDir ? 15 : input.ThrottleSeconds;
+            entity.ExitAction = isWebDir ? NssmExecutor.DefaultExitAction : validated.ExitAction;
             entity.CurrentVersion = string.IsNullOrWhiteSpace(input.CurrentVersion) ? null : input.CurrentVersion.Trim();
             if (isWebDir)
             {
@@ -333,9 +360,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/install")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> InstallAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             var cmdResult = await _nssmExecutor.InstallAsync(entity);
             return await FinalizeControlActionAsync(entity, "Install", cmdResult, updateStartTime: false);
@@ -343,9 +371,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/start")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> StartAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             var cmdResult = await _nssmExecutor.StartAsync(entity.ServiceName);
             return await FinalizeControlActionAsync(entity, "Start", cmdResult, updateStartTime: cmdResult.IsSuccess);
@@ -353,9 +382,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/stop")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> StopAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
             var cmdResult = await _nssmExecutor.StopAsync(entity.ServiceName);
@@ -364,9 +394,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/restart")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> RestartAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
 
@@ -390,29 +421,63 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/uninstall")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> UninstallAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
             var cmdResult = await _nssmExecutor.RemoveAsync(entity.ServiceName);
             return await FinalizeControlActionAsync(entity, "Uninstall", cmdResult, updateStartTime: false);
         }
 
+        [HttpPost("{id:guid}/sync-nssm-config")]
+        [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
+        public async Task<ServiceControlResultDto> SyncNssmConfigAsync([FromRoute] Guid id)
+        {
+            var entity = await GetRequiredEntityInShortUowAsync(id);
+            EnsureWindowsServiceMode(entity);
+            if (!IsInstalledStatus(entity.LastKnownStatus))
+            {
+                throw new UserFriendlyException("仅已安装的 Windows 服务允许同步 NSSM 配置，请先安装服务或刷新服务状态。");
+            }
+
+            var cmdResult = await _nssmExecutor.ApplyRuntimeConfigAsync(entity);
+            var result = await FinalizeControlActionAsync(entity, "SyncNssmConfig", cmdResult, updateStartTime: false);
+            if (result.IsSuccess)
+            {
+                result.Message = $"NSSM 运行配置已同步至「{entity.ServiceName}」，请重启服务以使最新参数生效。";
+            }
+
+            return result;
+        }
+
         [HttpPost("{id:guid}/refresh-status")]
         [Permission(ServiceKeeperPermissions.ServiceList)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ManagedServiceDto> RefreshStatusAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             if (entity.DeployMode == ServiceDeployModeEnum.WebDirectory)
             {
                 return MapToDto(entity);
             }
 
             var statusResult = await _nssmExecutor.GetStatusAsync(entity.ServiceName);
-            entity.LastKnownStatus = statusResult.Status;
-            entity.LastCheckTime = DateTime.Now;
-            await _repository.UpdateAsync(entity);
+            var checkTime = DateTime.Now;
+            var isActiveState = statusResult.Status is ServiceStatusEnum.Running
+                or ServiceStatusEnum.Starting
+                or ServiceStatusEnum.Stopping
+                or ServiceStatusEnum.Paused;
+            var effectivePid = isActiveState ? entity.LastPid : null;
+
+            await UpdateServiceControlStatusInShortUowAsync(
+                entity,
+                statusResult.Status,
+                effectivePid,
+                checkTime,
+                startTime: null);
             return MapToDto(entity);
         }
 
@@ -566,7 +631,7 @@ namespace Yi.Abp.Application.Services
             }
 
             var serviceName = (input.ServiceName ?? string.Empty).Trim();
-            ValidateInput(input, serviceName);
+            var validated = ValidateInput(input, serviceName);
 
             var rawWorkDir = (input.WorkDirectory ?? string.Empty).Trim();
             ValidateBootstrapWorkDirectorySafety(rawWorkDir);
@@ -652,6 +717,7 @@ namespace Yi.Abp.Application.Services
                 var stderrPath = ResolveDefaultLogPath(input.StderrLogPath, fullWorkDir, "stderr.log");
                 var preserveJson = NormalizePreservePatternsJson(input.PreservePatterns, input.PreservePatternsJson);
                 var isWebDir = input.DeployMode == ServiceDeployModeEnum.WebDirectory;
+                var allowMonitor = !isWebDir || validated.HealthCheck.HealthCheckType != HealthCheckTypeEnum.None;
 
                 var entity = new ManagedServiceEntity(_guidGenerator.Create())
                 {
@@ -668,7 +734,19 @@ namespace Yi.Abp.Application.Services
                     StopTimeoutSeconds = input.StopTimeoutSeconds > 0 ? input.StopTimeoutSeconds : _options.DefaultStopTimeoutSeconds,
                     HealthCheckSeconds = input.HealthCheckSeconds > 0 ? input.HealthCheckSeconds : _options.DefaultHealthCheckSeconds,
                     AutoRollbackOnFail = input.AutoRollbackOnFail,
-                    MonitorEnabled = !isWebDir && input.MonitorEnabled,
+                    MonitorEnabled = allowMonitor && input.MonitorEnabled,
+                    HealthCheckType = validated.HealthCheck.HealthCheckType,
+                    HealthCheckUrl = validated.HealthCheck.HealthCheckUrl,
+                    HealthCheckTcpHost = validated.HealthCheck.HealthCheckTcpHost,
+                    HealthCheckTcpPort = validated.HealthCheck.HealthCheckTcpPort,
+                    HealthCheckTimeoutSeconds = validated.HealthCheck.HealthCheckTimeoutSeconds,
+                    HealthCheckExpectedStatusCode = validated.HealthCheck.HealthCheckExpectedStatusCode,
+                    MaxBackupsToKeep = validated.MaxBackupsToKeep,
+                    EnvironmentVariablesJson = isWebDir ? null : validated.EnvironmentVariablesJson,
+                    StartMode = isWebDir ? ServiceStartModeEnum.Auto : input.StartMode,
+                    RestartDelayMs = isWebDir ? 5000 : input.RestartDelayMs,
+                    ThrottleSeconds = isWebDir ? 15 : input.ThrottleSeconds,
+                    ExitAction = isWebDir ? NssmExecutor.DefaultExitAction : validated.ExitAction,
                     CurrentVersion = string.IsNullOrWhiteSpace(input.CurrentVersion) ? null : input.CurrentVersion.Trim(),
                     LastKnownStatus = isWebDir ? ServiceStatusEnum.Unknown : ServiceStatusEnum.NotInstalled,
                     CreationTime = DateTime.Now,
@@ -737,6 +815,77 @@ namespace Yi.Abp.Application.Services
             return entity;
         }
 
+        private async Task<ManagedServiceEntity> GetRequiredEntityInShortUowAsync(Guid id)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                return await GetRequiredEntityAsync(id);
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            var db = await _repository.GetDbContextAsync();
+            var entity = await db.Queryable<ManagedServiceEntity>()
+                .Where(x => x.Id == id && !x.IsDeleted)
+                .FirstAsync();
+            await uow.CompleteAsync(CancellationToken.None);
+
+            if (entity == null)
+            {
+                throw new UserFriendlyException("未找到指定的托管服务记录。");
+            }
+
+            return entity;
+        }
+
+        private async Task UpdateServiceControlStatusInShortUowAsync(
+            ManagedServiceEntity entity,
+            ServiceStatusEnum status,
+            int? lastPid,
+            DateTime checkTime,
+            DateTime? startTime)
+        {
+            entity.LastKnownStatus = status;
+            entity.LastPid = lastPid;
+            entity.LastCheckTime = checkTime;
+            if (startTime.HasValue)
+            {
+                entity.LastStartTime = startTime.Value;
+            }
+
+            async Task ExecuteUpdateAsync()
+            {
+                var db = await _repository.GetDbContextAsync();
+                var update = db.Updateable<ManagedServiceEntity>()
+                    .SetColumns(x => x.LastKnownStatus == status)
+                    .SetColumns(x => x.LastPid == lastPid)
+                    .SetColumns(x => x.LastCheckTime == checkTime);
+
+                if (startTime.HasValue)
+                {
+                    var effectiveStartTime = startTime.Value;
+                    update = update.SetColumns(x => x.LastStartTime == effectiveStartTime);
+                }
+
+                await update
+                    .Where(x => x.Id == entity.Id && !x.IsDeleted)
+                    .ExecuteCommandAsync();
+            }
+
+            if (_unitOfWorkManager == null)
+            {
+                await ExecuteUpdateAsync();
+                return;
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            await ExecuteUpdateAsync();
+            await uow.CompleteAsync(CancellationToken.None);
+        }
+
         private async Task<ServiceControlResultDto> FinalizeControlActionAsync(
             ManagedServiceEntity entity,
             string action,
@@ -744,14 +893,22 @@ namespace Yi.Abp.Application.Services
             bool updateStartTime)
         {
             var statusResult = await _nssmExecutor.GetStatusAsync(entity.ServiceName);
-            entity.LastKnownStatus = statusResult.Status;
-            entity.LastCheckTime = DateTime.Now;
-            if (updateStartTime)
-            {
-                entity.LastStartTime = DateTime.Now;
-            }
+            var checkTime = DateTime.Now;
+            DateTime? startTime = updateStartTime ? checkTime : null;
+            var isActiveState = statusResult.Status is ServiceStatusEnum.Running
+                or ServiceStatusEnum.Starting
+                or ServiceStatusEnum.Stopping
+                or ServiceStatusEnum.Paused;
+            var effectivePid = isActiveState && !string.Equals(action, "Restart", StringComparison.OrdinalIgnoreCase)
+                ? entity.LastPid
+                : null;
 
-            await _repository.UpdateAsync(entity);
+            await UpdateServiceControlStatusInShortUowAsync(
+                entity,
+                statusResult.Status,
+                effectivePid,
+                checkTime,
+                startTime);
 
             var msg = cmdResult.IsSuccess
                 ? $"{action} 执行成功，当前状态：{statusResult.Status}"
@@ -817,7 +974,13 @@ namespace Yi.Abp.Application.Services
             }
         }
 
-        internal static void ValidateInput(ManagedServiceCreateUpdateInput input, string serviceName)
+        internal sealed record ValidatedServiceExtensions(
+            NormalizedHealthCheckConfig HealthCheck,
+            int? MaxBackupsToKeep,
+            string? EnvironmentVariablesJson,
+            string ExitAction);
+
+        internal static ValidatedServiceExtensions ValidateInput(ManagedServiceCreateUpdateInput input, string serviceName)
         {
             NssmExecutor.ValidateServiceName(serviceName);
             NssmExecutor.ValidateNoControlChars(input.DisplayName, "展示名称");
@@ -835,6 +998,76 @@ namespace Yi.Abp.Application.Services
             NssmExecutor.ValidatePathField(input.ExecutablePath, "主程序路径", required: !isWebDir, fullWorkDir);
             NssmExecutor.ValidatePathField(input.StdoutLogPath, "标准输出日志路径", required: false, fullWorkDir);
             NssmExecutor.ValidatePathField(input.StderrLogPath, "标准错误日志路径", required: false, fullWorkDir);
+
+            var healthCheck = AppHealthProbe.ValidateAndNormalizeConfig(
+                input.HealthCheckType,
+                input.HealthCheckUrl,
+                input.HealthCheckTcpHost,
+                input.HealthCheckTcpPort,
+                input.HealthCheckTimeoutSeconds,
+                input.HealthCheckExpectedStatusCode);
+
+            if (input.MaxBackupsToKeep.HasValue &&
+                (input.MaxBackupsToKeep.Value < 1 || input.MaxBackupsToKeep.Value > 1000))
+            {
+                throw new UserFriendlyException("单服务保留备份上限 MaxBackupsToKeep 必须在 1~1000 之间。");
+            }
+
+            var exitAction = NssmExecutor.DefaultExitAction;
+            string? envJson = null;
+            if (!isWebDir)
+            {
+                exitAction = NssmExecutor.ValidateRestartPolicy(
+                    input.StartMode,
+                    input.RestartDelayMs,
+                    input.ThrottleSeconds,
+                    input.ExitAction);
+                envJson = NormalizeEnvironmentVariablesJson(input.EnvironmentVariables, input.EnvironmentVariablesJson);
+            }
+
+            return new ValidatedServiceExtensions(
+                healthCheck,
+                input.MaxBackupsToKeep,
+                envJson,
+                exitAction);
+        }
+
+        private static string? NormalizeEnvironmentVariablesJson(
+            List<ServiceEnvVarItem>? items,
+            string? rawJson)
+        {
+            if (items != null)
+            {
+                return NssmExecutor.SerializeEnvironmentVariables(items);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rawJson))
+            {
+                var parsed = NssmExecutor.ParseAndValidateEnvironmentVariablesJson(rawJson);
+                return NssmExecutor.SerializeEnvironmentVariables(parsed);
+            }
+
+            return null;
+        }
+
+        private static List<ServiceEnvVarItem> DeserializeEnvironmentVariablesSafe(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return new List<ServiceEnvVarItem>();
+            }
+
+            try
+            {
+                return JsonSerializer.Deserialize<List<ServiceEnvVarItem>>(
+                           json,
+                           new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                       ?? new List<ServiceEnvVarItem>();
+            }
+            catch
+            {
+                return new List<ServiceEnvVarItem>();
+            }
         }
 
         internal static string ResolveDefaultLogPath(string? configuredPath, string workDirectory, string defaultFileName)
@@ -919,6 +1152,23 @@ namespace Yi.Abp.Application.Services
                 HealthCheckSeconds = entity.HealthCheckSeconds,
                 AutoRollbackOnFail = entity.AutoRollbackOnFail,
                 MonitorEnabled = entity.MonitorEnabled,
+                HealthCheckType = entity.HealthCheckType,
+                HealthCheckUrl = entity.HealthCheckUrl,
+                HealthCheckTcpHost = entity.HealthCheckTcpHost,
+                HealthCheckTcpPort = entity.HealthCheckTcpPort,
+                HealthCheckTimeoutSeconds = entity.HealthCheckTimeoutSeconds <= 0
+                    ? AppHealthProbeConsts.DefaultTimeoutSeconds
+                    : entity.HealthCheckTimeoutSeconds,
+                HealthCheckExpectedStatusCode = entity.HealthCheckExpectedStatusCode,
+                MaxBackupsToKeep = entity.MaxBackupsToKeep,
+                EnvironmentVariablesJson = entity.EnvironmentVariablesJson,
+                EnvironmentVariables = DeserializeEnvironmentVariablesSafe(entity.EnvironmentVariablesJson),
+                StartMode = entity.StartMode,
+                RestartDelayMs = entity.RestartDelayMs,
+                ThrottleSeconds = entity.ThrottleSeconds,
+                ExitAction = string.IsNullOrWhiteSpace(entity.ExitAction)
+                    ? NssmExecutor.DefaultExitAction
+                    : entity.ExitAction,
                 CurrentVersion = entity.CurrentVersion,
                 LastKnownStatus = entity.LastKnownStatus,
                 LastPid = entity.LastPid,
