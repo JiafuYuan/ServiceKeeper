@@ -195,3 +195,94 @@ export const updateManagedServicePreservePatterns = (
     { data: { preservePatterns } }
   );
 };
+
+export type StartupProgramKind = "DotNetAppHost" | "DotNetDll" | "NativeExe";
+
+export interface StartupProgramCandidate {
+  kind: StartupProgramKind | string;
+  displayName: string;
+  relativePath: string;
+  executablePath: string;
+  arguments: string;
+  isRecommended: boolean;
+  reason: string;
+}
+
+export interface StartupProgramDetectionResult {
+  workDirectory: string;
+  directoryExists: boolean;
+  isTruncated: boolean;
+  scannedFileCount: number;
+  candidates: StartupProgramCandidate[];
+}
+
+export interface BootstrapUploadedPackage {
+  packageToken: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  entryCount: number;
+  topLevelEntries: string[];
+  suggestedStripTopLevel: boolean;
+  candidates: StartupProgramCandidate[];
+  candidatesWhenStripped: StartupProgramCandidate[];
+}
+
+export interface CreateServiceFromPackagePayload
+  extends ManagedServiceFormModel {
+  packageToken: string;
+  stripTopLevelDirectory: boolean;
+}
+
+/** 扫描工作目录自动识别启动程序候选 */
+export const detectStartupPrograms = (workDirectory: string) => {
+  return http.request<{ data: StartupProgramDetectionResult }>(
+    "get",
+    "/managed-service/detect-startup",
+    {
+      params: { workDirectory }
+    }
+  );
+};
+
+/** 上传压缩包并预检建服候选启动程序 */
+export const uploadBootstrapPackage = (
+  file: File,
+  onUploadProgress?: (percent: number) => void
+) => {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  return http.request<{ data: BootstrapUploadedPackage }>(
+    "post",
+    "/managed-service/upload-bootstrap-package",
+    {
+      data: formData,
+      timeout: 600000,
+      onUploadProgress: evt => {
+        if (onUploadProgress && evt.total && evt.total > 0) {
+          onUploadProgress(
+            Math.min(100, Math.round((evt.loaded * 100) / evt.total))
+          );
+        }
+      }
+    },
+    {
+      headers: { "Content-Type": "multipart/form-data" }
+    }
+  );
+};
+
+/** 从已预检压缩包一键解压并建服 */
+export const createServiceFromPackage = (
+  data: CreateServiceFromPackagePayload
+) => {
+  return http.request<{ data: ManagedServiceItem }>(
+    "post",
+    "/managed-service/create-from-package",
+    {
+      data,
+      timeout: 600000
+    }
+  );
+};

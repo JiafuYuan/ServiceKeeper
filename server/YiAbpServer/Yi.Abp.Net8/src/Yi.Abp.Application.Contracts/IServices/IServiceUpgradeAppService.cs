@@ -14,12 +14,18 @@ namespace Yi.Abp.Application.Contracts.IServices
 
         Task<ServiceUpgradeLogDetailDto> ExecuteAsync(Guid serviceId, ExecuteUpgradeInput input);
 
+        Task<UpgradeAsyncAcceptedDto> ExecuteAsyncAsync(Guid serviceId, ExecuteUpgradeInput input);
+
         Task<List<ServiceBackupItemDto>> GetBackupsAsync(Guid serviceId);
 
         Task<ServiceUpgradeLogDetailDto> RollbackAsync(Guid serviceId, ExecuteRollbackInput input);
 
+        Task<UpgradeAsyncAcceptedDto> RollbackAsyncAsync(Guid serviceId, ExecuteRollbackInput input);
+
         Task<PagedResultDto<ServiceUpgradeLogDto>> GetLogsAsync(ServiceUpgradeLogGetListInput input);
 
         Task<ServiceUpgradeLogDetailDto> GetLogDetailAsync(Guid id);
+
+        Task<UpgradeProgressDto> GetLogProgressAsync(Guid id);
     }
 }

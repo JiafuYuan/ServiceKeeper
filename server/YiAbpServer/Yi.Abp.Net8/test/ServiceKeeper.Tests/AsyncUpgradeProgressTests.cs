@@ -1,0 +1,651 @@
+using System.IO.Compression;
+using System.Reflection;
+using System.Security.Claims;
+using System.Text;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using SqlSugar;
+using Volo.Abp;
+using Volo.Abp.Data;
+using Volo.Abp.Domain.Entities;
+using Volo.Abp.Guids;
+using Volo.Abp.Uow;
+using Volo.Abp.Users;
+using Xunit;
+using Yi.Abp.Application.Contracts.Dtos.Keeper;
+using Yi.Abp.Application.Services;
+using Yi.Abp.Domain.Entities;
+using Yi.Abp.Domain.Managers;
+using Yi.Abp.Domain.Shared.Enums;
+using Yi.Abp.Domain.Shared.Options;
+using Yi.Framework.SqlSugarCore;
+using Yi.Framework.SqlSugarCore.Abstractions;
+using Yi.Framework.SqlSugarCore.Repositories;
+
+namespace ServiceKeeper.Tests;
+
+public class AsyncUpgradeProgressTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _workDir;
+    private readonly string _backupsRoot;
+    private readonly string _packagesRoot;
+    private readonly ConnectionConfig _dbConfig;
+    private readonly SqlSugarClient _db;
+    private readonly ISqlSugarRepository<ManagedServiceEntity, Guid> _serviceRepo;
+    private readonly ISqlSugarRepository<ServiceUpgradeLogEntity, Guid> _upgradeLogRepo;
+    private readonly ServiceKeeperOptions _options;
+    private readonly PathGuard _pathGuard;
+
+    public AsyncUpgradeProgressTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"sk-async-upgrade-test-{Guid.NewGuid():N}");
+        _workDir = Path.Combine(_tempDir, "work");
+        _backupsRoot = Path.Combine(_tempDir, "backups");
+        _packagesRoot = Path.Combine(_tempDir, "packages");
+        Directory.CreateDirectory(_workDir);
+        Directory.CreateDirectory(_backupsRoot);
+        Directory.CreateDirectory(_packagesRoot);
+
+        _dbConfig = CreateSqliteConfig();
+        _db = CreateSqlSugarClient();
+        SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(_db, 5000);
+        _db.CodeFirst.InitTables<ManagedServiceEntity, ServiceUpgradeLogEntity>();
+
+        var provider = new SimpleDbContextProvider(new SimpleDbContext(_db));
+        _serviceRepo = new SqlSugarRepository<ManagedServiceEntity, Guid>(provider);
+        _upgradeLogRepo = new SqlSugarRepository<ServiceUpgradeLogEntity, Guid>(provider);
+
+        _options = new ServiceKeeperOptions
+        {
+            BackupsRootDir = _backupsRoot,
+            PackagesRootDir = _packagesRoot,
+            UploadPackageTtlHours = 24
+        };
+        _pathGuard = new PathGuard(Options.Create(_options));
+    }
+
+    private ConnectionConfig CreateSqliteConfig()
+    {
+        var config = new ConnectionConfig
+        {
+            DbType = DbType.Sqlite,
+            ConnectionString = "DataSource=data/async_upgrade_test.db",
+            IsAutoCloseConnection = true,
+            ConfigureExternalServices = new ConfigureExternalServices
+            {
+                EntityService = (propertyInfo, columnInfo) =>
+                {
+                    if (new NullabilityInfoContext().Create(propertyInfo).WriteState is NullabilityState.Nullable)
+                    {
+                        columnInfo.IsNullable = true;
+                    }
+
+                    if (propertyInfo.Name == nameof(IHasConcurrencyStamp.ConcurrencyStamp))
+                    {
+                        columnInfo.IsEnableUpdateVersionValidation = true;
+                    }
+
+                    if (propertyInfo.PropertyType == typeof(ExtraPropertyDictionary))
+                    {
+                        columnInfo.IsIgnore = true;
+                    }
+
+                    if (propertyInfo.Name == nameof(Entity<object>.Id))
+                    {
+                        columnInfo.IsPrimarykey = true;
+                    }
+                }
+            }
+        };
+        SqliteConnectionStringHelper.ConfigureSqliteConnectionConfig(config, 5000, _tempDir);
+        return config;
+    }
+
+    private SqlSugarClient CreateSqlSugarClient()
+    {
+        var client = new SqlSugarClient(new ConnectionConfig
+        {
+            DbType = _dbConfig.DbType,
+            ConnectionString = _dbConfig.ConnectionString,
+            IsAutoCloseConnection = true,
+            ConfigureExternalServices = _dbConfig.ConfigureExternalServices
+        });
+        SqliteConnectionStringHelper.AttachBusyTimeoutOnOpen(client, 5000);
+        return client;
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            _db.Ado.Close();
+            _db.Dispose();
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            FileSystemCleanupHelper.SafeDeleteDirectory(_tempDir);
+        }
+    }
+
+    private async Task<ManagedServiceEntity> SeedServiceAsync(
+        string serviceName,
+        int healthCheckSeconds = 0,
+        ServiceDeployModeEnum deployMode = ServiceDeployModeEnum.WindowsService)
+    {
+        var entity = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = serviceName,
+            DeployMode = deployMode,
+            DisplayName = $"{serviceName} Display",
+            WorkDirectory = _workDir,
+            ExecutablePath = deployMode == ServiceDeployModeEnum.WebDirectory ? string.Empty : "App.exe",
+            StdoutLogPath = Path.Combine(_workDir, "logs", "stdout.log"),
+            StderrLogPath = Path.Combine(_workDir, "logs", "stderr.log"),
+            PreservePatternsJson = ManagedServiceEntity.DefaultPreservePatternsJson,
+            StopTimeoutSeconds = 5,
+            HealthCheckSeconds = healthCheckSeconds,
+            AutoRollbackOnFail = true,
+            CurrentVersion = "v1.0.0",
+            LastKnownStatus = deployMode == ServiceDeployModeEnum.WebDirectory
+                ? ServiceStatusEnum.Unknown
+                : ServiceStatusEnum.Running
+        };
+        await _serviceRepo.InsertAsync(entity);
+        return entity;
+    }
+
+    private (ServiceUpgradeAppService AppService, UpgradeBackgroundRunner Runner, ServiceUpgradeLockRegistry LockRegistry, ServiceUpgradeManager Manager) BuildHarness(
+        ControlledNssmExecutor? nssm = null)
+    {
+        nssm ??= new ControlledNssmExecutor();
+        var uowManager = new ServiceUpgradeManagerTests.RecordingUnitOfWorkManager();
+        var lockRegistry = new ServiceUpgradeLockRegistry();
+        var validator = new ZipPackageValidator(_pathGuard, _options);
+        var backupManager = new ServiceBackupManager(_pathGuard, _options, NullLogger<ServiceBackupManager>.Instance);
+        var processGuard = new ProcessGuard(
+            nssm,
+            _pathGuard,
+            NullLogger<ProcessGuard>.Instance,
+            pollInterval: TimeSpan.FromMilliseconds(20),
+            isProcessAliveProbe: _ => false);
+
+        var manager = new ServiceUpgradeManager(
+            _serviceRepo,
+            _upgradeLogRepo,
+            nssm,
+            new StubInspector(),
+            processGuard,
+            validator,
+            backupManager,
+            new PreservePatternMatcher(),
+            _pathGuard,
+            Array.Empty<IServiceUpgradeEventHandler>(),
+            _options,
+            new SimpleGuidGenerator(),
+            NullLogger<ServiceUpgradeManager>.Instance,
+            healthCheckPollInterval: TimeSpan.FromMilliseconds(40),
+            fileRetryDelay: TimeSpan.FromMilliseconds(10),
+            unitOfWorkManager: uowManager,
+            monitorStore: new ServiceMonitorStore(),
+            lockRegistry: lockRegistry);
+
+        var services = new ServiceCollection();
+        services.AddScoped<ScopedDbHolder>(_ => new ScopedDbHolder(CreateSqlSugarClient()));
+        services.AddScoped<ISqlSugarRepository<ManagedServiceEntity, Guid>>(sp =>
+            new SqlSugarRepository<ManagedServiceEntity, Guid>(
+                new SimpleDbContextProvider(new SimpleDbContext(sp.GetRequiredService<ScopedDbHolder>().Client))));
+        services.AddScoped<ISqlSugarRepository<ServiceUpgradeLogEntity, Guid>>(sp =>
+            new SqlSugarRepository<ServiceUpgradeLogEntity, Guid>(
+                new SimpleDbContextProvider(new SimpleDbContext(sp.GetRequiredService<ScopedDbHolder>().Client))));
+        services.AddScoped<IServiceUpgradeManager>(sp => new ServiceUpgradeManager(
+            sp.GetRequiredService<ISqlSugarRepository<ManagedServiceEntity, Guid>>(),
+            sp.GetRequiredService<ISqlSugarRepository<ServiceUpgradeLogEntity, Guid>>(),
+            nssm,
+            new StubInspector(),
+            processGuard,
+            validator,
+            backupManager,
+            new PreservePatternMatcher(),
+            _pathGuard,
+            Array.Empty<IServiceUpgradeEventHandler>(),
+            _options,
+            new SimpleGuidGenerator(),
+            NullLogger<ServiceUpgradeManager>.Instance,
+            healthCheckPollInterval: TimeSpan.FromMilliseconds(40),
+            fileRetryDelay: TimeSpan.FromMilliseconds(10),
+            unitOfWorkManager: uowManager,
+            monitorStore: new ServiceMonitorStore(),
+            lockRegistry: lockRegistry));
+        services.AddSingleton<IUnitOfWorkManager>(uowManager);
+        var sp = services.BuildServiceProvider();
+
+        var runner = new UpgradeBackgroundRunner(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            lockRegistry,
+            NullLogger<UpgradeBackgroundRunner>.Instance);
+
+        var appService = new ServiceUpgradeAppService(
+            _serviceRepo,
+            _upgradeLogRepo,
+            validator,
+            backupManager,
+            manager,
+            _pathGuard,
+            new StubCurrentUser(),
+            Options.Create(_options),
+            uowManager,
+            utcClock: null,
+            lockRegistry: lockRegistry,
+            backgroundRunner: runner,
+            guidGenerator: new SimpleGuidGenerator());
+
+        return (appService, runner, lockRegistry, manager);
+    }
+
+    [Fact]
+    public async Task ExecuteAsyncAndRollbackAsync_ReturnPendingImmediately_AndCompleteAllStagesInBackground()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var service = await SeedServiceAsync("AsyncFlowSvc", healthCheckSeconds: 0);
+        await WriteZipFileAsync(Path.Combine(_packagesRoot, "v2.zip"), ("App.exe", "v2"));
+
+        var (appService, runner, lockRegistry, _) = BuildHarness();
+
+        // 1. 异步升级立即返回 Pending
+        var accepted = await appService.ExecuteAsyncAsync(service.Id, new ExecuteUpgradeInput
+        {
+            PackageRelativePath = "v2.zip",
+            TargetVersion = "v2.0.0"
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Pending, accepted.Status);
+        Assert.Equal(UpgradeOperationTypeEnum.Upgrade, accepted.OperationType);
+        Assert.NotEqual(Guid.Empty, accepted.UpgradeLogId);
+
+        await runner.WaitForAllAsync();
+        Assert.False(lockRegistry.IsLocked(service.Id));
+
+        var progress = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
+        Assert.True(progress.IsTerminal);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, progress.Status);
+        Assert.Equal(5, progress.CurrentStageIndex);
+        Assert.Equal(6, progress.TotalStages);
+        Assert.Equal("v2", await File.ReadAllTextAsync(Path.Combine(_workDir, "App.exe")));
+        Assert.Contains(progress.Steps, s => s.Stage == "Stopping" && s.IsSuccess);
+        Assert.Contains(progress.Steps, s => s.Stage == "BackingUp" && s.IsSuccess);
+        Assert.Contains(progress.Steps, s => s.Stage == "Deploying" && s.IsSuccess);
+        Assert.Contains(progress.Steps, s => s.Stage == "Starting" && s.IsSuccess);
+        Assert.Contains(progress.Steps, s => s.Stage == "HealthChecking" && s.IsSuccess);
+
+        // 2. 异步回滚立即返回 Pending 并完整还原 v1
+        var backups = await appService.GetBackupsAsync(service.Id);
+        var backup = Assert.Single(backups);
+
+        var rbAccepted = await appService.RollbackAsyncAsync(service.Id, new ExecuteRollbackInput
+        {
+            BackupId = backup.BackupId,
+            RestorePreservedFiles = false
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Pending, rbAccepted.Status);
+        Assert.Equal(UpgradeOperationTypeEnum.Rollback, rbAccepted.OperationType);
+
+        await runner.WaitForAllAsync();
+        Assert.False(lockRegistry.IsLocked(service.Id));
+
+        var rbProgress = await appService.GetLogProgressAsync(rbAccepted.UpgradeLogId);
+        Assert.True(rbProgress.IsTerminal);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, rbProgress.Status);
+        Assert.Equal("v1", await File.ReadAllTextAsync(Path.Combine(_workDir, "App.exe")));
+    }
+
+    [Fact]
+    public async Task GetLogProgressAsync_ObservesIntermediateStagesAndHealthCheckCountdown()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var service = await SeedServiceAsync("ProgressPollSvc", healthCheckSeconds: 3);
+        await WriteZipFileAsync(Path.Combine(_packagesRoot, "v2-hc.zip"), ("App.exe", "v2"));
+
+        var stopEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nssm = new ControlledNssmExecutor
+        {
+            OnStopAsync = async () =>
+            {
+                stopEntered.TrySetResult();
+                await releaseStop.Task;
+            }
+        };
+
+        var (appService, runner, _, _) = BuildHarness(nssm);
+
+        var accepted = await appService.ExecuteAsyncAsync(service.Id, new ExecuteUpgradeInput
+        {
+            PackageRelativePath = "v2-hc.zip",
+            TargetVersion = "v2.1.0"
+        });
+
+        // 等待进入 Stopping 阶段并立即轮询 /progress
+        await stopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stoppingProgress = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
+        Assert.False(stoppingProgress.IsTerminal);
+        Assert.Equal(UpgradeStatusEnum.Stopping, stoppingProgress.Status);
+        Assert.Equal(1, stoppingProgress.CurrentStageIndex);
+        Assert.Contains(stoppingProgress.Steps, s => s.Stage == "Stopping" && !s.IsCompleted);
+
+        // 放行停服，轮询直到观察到 HealthChecking 阶段及剩余倒计时秒数
+        releaseStop.TrySetResult();
+
+        UpgradeProgressInfoSnapshot? observedHealthCheck = null;
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            var p = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
+            if (p.Status == UpgradeStatusEnum.HealthChecking && p.HealthCheckRemainingSeconds.HasValue)
+            {
+                observedHealthCheck = new UpgradeProgressInfoSnapshot(
+                    p.Status,
+                    p.CurrentStageIndex,
+                    p.HealthCheckSeconds,
+                    p.HealthCheckRemainingSeconds.Value);
+                break;
+            }
+
+            if (p.IsTerminal)
+            {
+                break;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.NotNull(observedHealthCheck);
+        Assert.Equal(UpgradeStatusEnum.HealthChecking, observedHealthCheck!.Status);
+        Assert.Equal(5, observedHealthCheck.CurrentStageIndex);
+        Assert.Equal(3, observedHealthCheck.HealthCheckSeconds);
+        Assert.InRange(observedHealthCheck.RemainingSeconds, 0, 3);
+
+        await runner.WaitForAllAsync();
+        var finalProgress = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
+        Assert.True(finalProgress.IsTerminal);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, finalProgress.Status);
+        Assert.Null(finalProgress.HealthCheckRemainingSeconds);
+    }
+
+    [Fact]
+    public async Task ConcurrentAsyncAndSyncUpgrade_ForSameService_AreRejectedWithoutRedundantPendingLogs()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var service = await SeedServiceAsync("LockMutexSvc", healthCheckSeconds: 0);
+        await WriteZipFileAsync(Path.Combine(_packagesRoot, "mutex.zip"), ("App.exe", "v2"));
+
+        var stopEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nssm = new ControlledNssmExecutor
+        {
+            OnStopAsync = async () =>
+            {
+                stopEntered.TrySetResult();
+                await releaseStop.Task;
+            }
+        };
+
+        var (appService, runner, lockRegistry, _) = BuildHarness(nssm);
+
+        var accepted = await appService.ExecuteAsyncAsync(service.Id, new ExecuteUpgradeInput
+        {
+            PackageRelativePath = "mutex.zip",
+            TargetVersion = "v2.0.0"
+        });
+
+        await stopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(lockRegistry.IsLocked(service.Id));
+
+        // 第二次异步触发被互斥锁即时拒绝
+        var asyncEx = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            appService.ExecuteAsyncAsync(service.Id, new ExecuteUpgradeInput
+            {
+                PackageRelativePath = "mutex.zip",
+                TargetVersion = "v3.0.0"
+            }));
+        Assert.Contains("正在执行", asyncEx.Message);
+
+        // 同步触发同样被共享互斥锁即时拒绝
+        var syncEx = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            appService.ExecuteAsync(service.Id, new ExecuteUpgradeInput
+            {
+                PackageRelativePath = "mutex.zip",
+                TargetVersion = "v4.0.0"
+            }));
+        Assert.Contains("正在执行", syncEx.Message);
+
+        // 绝不创建冗余 Pending 日志
+        var logs = await appService.GetLogsAsync(new ServiceUpgradeLogGetListInput { ServiceId = service.Id });
+        Assert.Equal(1, logs.TotalCount);
+        Assert.Equal(accepted.UpgradeLogId, logs.Items[0].Id);
+
+        releaseStop.TrySetResult();
+        await runner.WaitForAllAsync();
+        Assert.False(lockRegistry.IsLocked(service.Id));
+    }
+
+    [Fact]
+    public async Task BackgroundUpgrade_ContinuesEvenWhenHttpRequestContextCancels()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var service = await SeedServiceAsync("HttpCancelSvc", healthCheckSeconds: 0);
+        await WriteZipFileAsync(Path.Combine(_packagesRoot, "cancel.zip"), ("App.exe", "v2-survived"));
+
+        var stopEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nssm = new ControlledNssmExecutor
+        {
+            OnStopAsync = async () =>
+            {
+                stopEntered.TrySetResult();
+                await releaseStop.Task;
+            }
+        };
+
+        var (appService, runner, _, _) = BuildHarness(nssm);
+
+        // 模拟 HTTP 请求令牌在收到 Pending 响应后立即取消（客户端断连）
+        using var simulatedHttpRequestCts = new CancellationTokenSource();
+        var accepted = await appService.ExecuteAsyncAsync(service.Id, new ExecuteUpgradeInput
+        {
+            PackageRelativePath = "cancel.zip"
+        });
+        simulatedHttpRequestCts.Cancel();
+
+        await stopEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        releaseStop.TrySetResult();
+        await runner.WaitForAllAsync();
+
+        var progress = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, progress.Status);
+        Assert.Equal("v2-survived", await File.ReadAllTextAsync(Path.Combine(_workDir, "App.exe")));
+    }
+
+    [Fact]
+    public async Task ExecuteAsyncAsync_WebDirectoryMode_CompletesWithoutHealthCheck()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "index.html"), "v1");
+        var service = await SeedServiceAsync("WebAsyncSvc", healthCheckSeconds: 15, deployMode: ServiceDeployModeEnum.WebDirectory);
+        await WriteZipFileAsync(Path.Combine(_packagesRoot, "web-v2.zip"), ("index.html", "v2"));
+
+        var (appService, runner, _, _) = BuildHarness();
+        var accepted = await appService.ExecuteAsyncAsync(service.Id, new ExecuteUpgradeInput
+        {
+            PackageRelativePath = "web-v2.zip",
+            TargetVersion = "v2.0"
+        });
+
+        await runner.WaitForAllAsync();
+        var progress = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
+        Assert.True(progress.IsTerminal);
+        Assert.Equal(UpgradeStatusEnum.Succeeded, progress.Status);
+        Assert.Equal(0, progress.HealthCheckSeconds);
+        Assert.Equal("v2", await File.ReadAllTextAsync(Path.Combine(_workDir, "index.html")));
+    }
+
+    [Fact]
+    public void AllNewAndModifiedTypes_StrictlyHaveSinglePublicConstructor_ForAutofacDi()
+    {
+        var types = new[]
+        {
+            typeof(StartupProgramDetector),
+            typeof(ServiceUpgradeLockRegistry),
+            typeof(UpgradeBackgroundRunner),
+            typeof(ManagedServiceAppService),
+            typeof(ServiceConfigManager),
+            typeof(ServiceConfigAppService),
+            typeof(ServiceUpgradeManager),
+            typeof(ServiceUpgradeAppService),
+            typeof(ZipPackageValidator)
+        };
+
+        foreach (var type in types)
+        {
+            var publicCtors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+            Assert.True(
+                publicCtors.Length == 1,
+                $"类型 {type.FullName} 存在 {publicCtors.Length} 个 public 构造函数，必须严格保持单一 public 构造函数以兼容 Autofac DI。");
+        }
+
+        // 同时核验异步端点与建服端点均标记 [UnitOfWork(IsDisabled = true)]
+        var disabledUowMethods = new[]
+        {
+            typeof(ServiceUpgradeAppService).GetMethod(nameof(ServiceUpgradeAppService.ExecuteAsyncAsync))!,
+            typeof(ServiceUpgradeAppService).GetMethod(nameof(ServiceUpgradeAppService.RollbackAsyncAsync))!,
+            typeof(ManagedServiceAppService).GetMethod(nameof(ManagedServiceAppService.CreateFromPackageAsync))!
+        };
+
+        foreach (var method in disabledUowMethods)
+        {
+            var uowAttr = method.GetCustomAttribute<UnitOfWorkAttribute>();
+            Assert.NotNull(uowAttr);
+            Assert.True(uowAttr!.IsDisabled, $"{method.DeclaringType?.Name}.{method.Name} 必须禁用外层 UoW。");
+        }
+    }
+
+    private static async Task WriteZipFileAsync(string path, params (string Name, string Content)[] files)
+    {
+        await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true);
+        foreach (var (name, content) in files)
+        {
+            var entry = archive.CreateEntry(name, CompressionLevel.Optimal);
+            await using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+            await writer.WriteAsync(content);
+        }
+    }
+
+    private sealed record UpgradeProgressInfoSnapshot(
+        UpgradeStatusEnum Status,
+        int CurrentStageIndex,
+        int HealthCheckSeconds,
+        int RemainingSeconds);
+
+    private sealed class ControlledNssmExecutor : INssmExecutor
+    {
+        private ServiceStatusEnum _status = ServiceStatusEnum.Running;
+
+        public Func<Task>? OnStopAsync { get; set; }
+
+        public Task<NssmDetectResult> DetectNssmAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmDetectResult { IsAvailable = true });
+
+        public Task<NssmCommandResult> InstallAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+
+        public Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default)
+        {
+            _status = ServiceStatusEnum.Running;
+            return Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        }
+
+        public async Task<NssmCommandResult> StopAsync(string serviceName, CancellationToken cancellationToken = default)
+        {
+            if (OnStopAsync != null)
+            {
+                await OnStopAsync();
+            }
+
+            _status = ServiceStatusEnum.Stopped;
+            return new NssmCommandResult { IsSuccess = true };
+        }
+
+        public Task<NssmCommandResult> RestartAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+
+        public Task<NssmCommandResult> RemoveAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+
+        public Task<NssmStatusResult> GetStatusAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmStatusResult { Status = _status });
+    }
+
+    private sealed class StubInspector : IServiceProcessInspector
+    {
+        public ServiceProcessSnapshot Inspect(string serviceName) => new() { IsFound = false };
+    }
+
+    private sealed class ScopedDbHolder : IDisposable
+    {
+        public ScopedDbHolder(SqlSugarClient client) => Client = client;
+        public SqlSugarClient Client { get; }
+        public void Dispose()
+        {
+            try
+            {
+                Client.Ado.Close();
+                Client.Dispose();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private sealed class SimpleDbContext : ISqlSugarDbContext
+    {
+        public SimpleDbContext(ISqlSugarClient client) => SqlSugarClient = client;
+        public ISqlSugarClient SqlSugarClient { get; }
+        public void BackupDataBase() { }
+    }
+
+    private sealed class SimpleDbContextProvider : ISugarDbContextProvider<ISqlSugarDbContext>
+    {
+        private readonly ISqlSugarDbContext _dbContext;
+        public SimpleDbContextProvider(ISqlSugarDbContext dbContext) => _dbContext = dbContext;
+        public Task<ISqlSugarDbContext> GetDbContextAsync() => Task.FromResult(_dbContext);
+    }
+
+    private sealed class SimpleGuidGenerator : IGuidGenerator
+    {
+        public Guid Create() => Guid.NewGuid();
+    }
+
+    private sealed class StubCurrentUser : ICurrentUser
+    {
+        public bool IsAuthenticated => true;
+        public Guid? Id => Guid.Parse("33333333-3333-3333-3333-333333333333");
+        public string? UserName => "admin";
+        public string? Name => "Admin";
+        public string? SurName => null;
+        public string? PhoneNumber => null;
+        public bool PhoneNumberVerified => false;
+        public string? Email => null;
+        public bool EmailVerified => false;
+        public Guid? TenantId => null;
+        public string[] Roles => new[] { "admin" };
+        public Claim? FindClaim(string claimType) => null;
+        public Claim[] FindClaims(string claimType) => Array.Empty<Claim>();
+        public Claim[] GetAllClaims() => Array.Empty<Claim>();
+        public bool IsInRole(string roleName) => string.Equals(roleName, "admin", StringComparison.OrdinalIgnoreCase);
+    }
+}

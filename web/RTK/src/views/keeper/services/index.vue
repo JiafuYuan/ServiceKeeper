@@ -8,6 +8,7 @@ import { PureTableBar } from "@/components/RePureTableBar";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import type { PaginationProps } from "@pureadmin/table";
 import ServiceForm from "./form.vue";
+import BootstrapServiceDrawer from "./BootstrapServiceDrawer.vue";
 import ConfigDrawer, {
   type ConfigDrawerServiceTarget
 } from "./ConfigDrawer.vue";
@@ -53,6 +54,7 @@ const nssmLoading = ref(false);
 const nssmInfo = ref<NssmInfo | null>(null);
 const dataList = ref<ManagedServiceItem[]>([]);
 const rowActionLoading = ref<Record<string, boolean>>({});
+const bootstrapDrawerVisible = ref(false);
 const configDrawerVisible = ref(false);
 const configTarget = ref<ConfigDrawerServiceTarget | null>(null);
 const upgradeDrawerVisible = ref(false);
@@ -321,13 +323,42 @@ async function runControlAction(
   }
 }
 
-function openConfigDrawer(row: ManagedServiceItem) {
+function openConfigDrawer(
+  row: ManagedServiceItem,
+  initialFilePath?: string,
+  autoDiffNew = false
+) {
   configTarget.value = {
     id: row.id,
     serviceName: row.serviceName,
-    displayName: row.displayName
+    deployMode: row.deployMode,
+    displayName: row.displayName,
+    initialFilePath,
+    autoDiffNew
   };
   configDrawerVisible.value = true;
+}
+
+function handleOpenConfigDiffFromUpgrade(payload: {
+  serviceId: string;
+  relativePath: string;
+}) {
+  const row = dataList.value.find(item => item.id === payload.serviceId);
+  if (!row) {
+    configTarget.value = {
+      id: payload.serviceId,
+      serviceName: upgradeTarget.value?.serviceName || "",
+      deployMode: upgradeTarget.value?.deployMode,
+      displayName: upgradeTarget.value?.displayName,
+      initialFilePath: payload.relativePath,
+      autoDiffNew: true
+    };
+    upgradeDrawerVisible.value = false;
+    configDrawerVisible.value = true;
+    return;
+  }
+  upgradeDrawerVisible.value = false;
+  openConfigDrawer(row, payload.relativePath, true);
 }
 
 function openUpgradeDrawer(row: ManagedServiceItem) {
@@ -349,6 +380,7 @@ function openRollbackDrawer(row: ManagedServiceItem) {
   rollbackTarget.value = {
     id: row.id,
     serviceName: row.serviceName,
+    deployMode: row.deployMode,
     displayName: row.displayName,
     currentVersion: row.currentVersion
   };
@@ -554,6 +586,14 @@ onMounted(() => {
     <PureTableBar title="托管服务列表" :columns="columns" @refresh="onSearch">
       <template #buttons>
         <el-button
+          type="success"
+          plain
+          :icon="useRenderIcon('ri:file-zip-line')"
+          @click="bootstrapDrawerVisible = true"
+        >
+          上传压缩包一键建服
+        </el-button>
+        <el-button
           type="primary"
           :icon="useRenderIcon(AddFill)"
           @click="openDialog('新增')"
@@ -756,6 +796,12 @@ onMounted(() => {
       </template>
     </PureTableBar>
 
+    <!-- 上传压缩包一键建服抽屉 -->
+    <BootstrapServiceDrawer
+      v-model:visible="bootstrapDrawerVisible"
+      @created="onSearch"
+    />
+
     <!-- 在线配置管理抽屉 -->
     <ConfigDrawer
       v-model:visible="configDrawerVisible"
@@ -769,6 +815,7 @@ onMounted(() => {
       :service="upgradeTarget"
       @completed="onSearch"
       @preserve-updated="onSearch"
+      @open-config-diff="handleOpenConfigDiffFromUpgrade"
     />
 
     <!-- 历史备份回滚抽屉 -->

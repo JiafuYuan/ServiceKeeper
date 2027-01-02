@@ -38,6 +38,21 @@ namespace Yi.Abp.Domain.Managers
         public string? OperatorName { get; set; }
 
         public Guid? OperatorId { get; set; }
+
+        /// <summary>
+        /// 异步触发模式预创建的审计日志 ID（为空时由编排器自行新建）
+        /// </summary>
+        public Guid? ExistingLogId { get; set; }
+
+        /// <summary>
+        /// 调用方（如异步后台执行器）是否已持有服务级并发互斥锁（true 时由调用方负责释放）
+        /// </summary>
+        public bool LockAlreadyAcquired { get; set; }
+
+        /// <summary>
+        /// 异步触发时预写入的初始步骤列表
+        /// </summary>
+        public List<UpgradeStepRecord>? InitialSteps { get; set; }
     }
 
     public class RollbackExecutionRequest
@@ -51,6 +66,12 @@ namespace Yi.Abp.Domain.Managers
         public string? OperatorName { get; set; }
 
         public Guid? OperatorId { get; set; }
+
+        public Guid? ExistingLogId { get; set; }
+
+        public bool LockAlreadyAcquired { get; set; }
+
+        public List<UpgradeStepRecord>? InitialSteps { get; set; }
     }
 
     /// <summary>
@@ -89,7 +110,6 @@ namespace Yi.Abp.Domain.Managers
         public static readonly TimeSpan DefaultHealthCheckPollInterval = TimeSpan.FromSeconds(1);
         public static readonly TimeSpan DefaultFileRetryDelay = TimeSpan.FromMilliseconds(150);
 
-        private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> ServiceLocks = new();
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
@@ -110,6 +130,7 @@ namespace Yi.Abp.Domain.Managers
         private readonly ILogger<ServiceUpgradeManager> _logger;
         private readonly IUnitOfWorkManager? _unitOfWorkManager;
         private readonly IServiceMonitorStore? _monitorStore;
+        private readonly IServiceUpgradeLockRegistry _lockRegistry;
         private readonly TimeSpan _healthCheckPollInterval;
         private readonly TimeSpan _fileRetryDelay;
         private readonly TimeSpan? _cleanupTimeoutOverride;
@@ -130,7 +151,8 @@ namespace Yi.Abp.Domain.Managers
             IGuidGenerator guidGenerator,
             ILogger<ServiceUpgradeManager> logger,
             IUnitOfWorkManager unitOfWorkManager,
-            IServiceMonitorStore monitorStore)
+            IServiceMonitorStore monitorStore,
+            IServiceUpgradeLockRegistry lockRegistry)
             : this(
                 serviceRepository,
                 upgradeLogRepository,
@@ -149,7 +171,8 @@ namespace Yi.Abp.Domain.Managers
                 null,
                 unitOfWorkManager,
                 monitorStore,
-                null)
+                null,
+                lockRegistry)
         {
         }
 
@@ -171,7 +194,8 @@ namespace Yi.Abp.Domain.Managers
             TimeSpan? fileRetryDelay = null,
             IUnitOfWorkManager? unitOfWorkManager = null,
             IServiceMonitorStore? monitorStore = null,
-            TimeSpan? cleanupTimeoutOverride = null)
+            TimeSpan? cleanupTimeoutOverride = null,
+            IServiceUpgradeLockRegistry? lockRegistry = null)
         {
             _serviceRepository = serviceRepository;
             _upgradeLogRepository = upgradeLogRepository;
@@ -188,6 +212,7 @@ namespace Yi.Abp.Domain.Managers
             _logger = logger;
             _unitOfWorkManager = unitOfWorkManager;
             _monitorStore = monitorStore;
+            _lockRegistry = lockRegistry ?? new ServiceUpgradeLockRegistry();
             _healthCheckPollInterval = healthCheckPollInterval.HasValue && healthCheckPollInterval.Value > TimeSpan.Zero
                 ? healthCheckPollInterval.Value
                 : DefaultHealthCheckPollInterval;
@@ -210,17 +235,20 @@ namespace Yi.Abp.Domain.Managers
             NssmExecutor.ValidateServiceName(service.ServiceName);
             var normalizedWorkDir = _pathGuard.ValidateRootDirectory(service.WorkDirectory);
 
-            var serviceLock = ServiceLocks.GetOrAdd(service.Id, _ => new SemaphoreSlim(1, 1));
-            if (!await serviceLock.WaitAsync(0, cancellationToken))
+            var ownsLock = !request.LockAlreadyAcquired;
+            if (ownsLock && !_lockRegistry.TryAcquire(service.Id))
             {
                 throw new UserFriendlyException(
                     $"服务 \"{service.ServiceName}\" 正在执行升级或回滚任务，请等待当前操作完成后再试。");
             }
 
             var sw = Stopwatch.StartNew();
-            var logId = _guidGenerator.Create();
+            var hasExistingLog = request.ExistingLogId.HasValue;
+            var logId = request.ExistingLogId ?? _guidGenerator.Create();
             var stagingDir = BuildStagingDirectory(logId.ToString("N"));
-            var steps = new List<UpgradeStepRecord>();
+            var steps = request.InitialSteps != null
+                ? new List<UpgradeStepRecord>(request.InitialSteps)
+                : new List<UpgradeStepRecord>();
             var skippedFiles = new List<SkippedPreserveFileRecord>();
 
             var log = new ServiceUpgradeLogEntity(logId)
@@ -233,7 +261,7 @@ namespace Yi.Abp.Domain.Managers
                     : request.OriginalPackageFileName.Trim(),
                 TargetVersion = string.IsNullOrWhiteSpace(request.TargetVersion) ? null : request.TargetVersion.Trim(),
                 Status = UpgradeStatusEnum.Pending,
-                StepsLogJson = "[]",
+                StepsLogJson = SerializeJson(steps),
                 SkippedFilesJson = "[]",
                 AutoRolledBack = false,
                 StartedAt = DateTime.Now,
@@ -254,7 +282,14 @@ namespace Yi.Abp.Domain.Managers
             {
                 try
                 {
-                    await InsertLogInShortUowAsync(log);
+                    if (!hasExistingLog)
+                    {
+                        await InsertLogInShortUowAsync(log);
+                    }
+                    else
+                    {
+                        await UpdateLogInShortUowAsync(log);
+                    }
 
                     // 阶段 1：Pending - 校验升级包并解压至 staging
                     await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验升级包并解压", async () =>
@@ -443,7 +478,7 @@ namespace Yi.Abp.Domain.Managers
                         (handler, evt, ct) => handler.OnUpgradeFailedAsync(evt, ct),
                         cleanupToken);
 
-                    if (failedAtPending && ex is UserFriendlyException)
+                    if (failedAtPending && ex is UserFriendlyException && !hasExistingLog)
                     {
                         throw;
                     }
@@ -512,7 +547,10 @@ namespace Yi.Abp.Domain.Managers
             finally
             {
                 SafeDeleteDirectory(stagingDir);
-                serviceLock.Release();
+                if (ownsLock)
+                {
+                    _lockRegistry.Release(service.Id);
+                }
             }
         }
 
@@ -551,17 +589,20 @@ namespace Yi.Abp.Domain.Managers
                 request.BackupId,
                 cancellationToken);
 
-            var serviceLock = ServiceLocks.GetOrAdd(service.Id, _ => new SemaphoreSlim(1, 1));
-            if (!await serviceLock.WaitAsync(0, cancellationToken))
+            var ownsLock = !request.LockAlreadyAcquired;
+            if (ownsLock && !_lockRegistry.TryAcquire(service.Id))
             {
                 throw new UserFriendlyException(
                     $"服务 \"{service.ServiceName}\" 正在执行升级或回滚任务，请等待当前操作完成后再试。");
             }
 
             var sw = Stopwatch.StartNew();
-            var logId = _guidGenerator.Create();
+            var hasExistingLog = request.ExistingLogId.HasValue;
+            var logId = request.ExistingLogId ?? _guidGenerator.Create();
             var stagingDir = BuildStagingDirectory(logId.ToString("N"));
-            var steps = new List<UpgradeStepRecord>();
+            var steps = request.InitialSteps != null
+                ? new List<UpgradeStepRecord>(request.InitialSteps)
+                : new List<UpgradeStepRecord>();
             var skippedFiles = new List<SkippedPreserveFileRecord>();
 
             var log = new ServiceUpgradeLogEntity(logId)
@@ -575,7 +616,7 @@ namespace Yi.Abp.Domain.Managers
                 TargetVersion = verifiedBackup.Manifest?.Version,
                 BackupPath = verifiedBackup.RelativeBackupPath,
                 Status = UpgradeStatusEnum.Pending,
-                StepsLogJson = "[]",
+                StepsLogJson = SerializeJson(steps),
                 SkippedFilesJson = "[]",
                 AutoRolledBack = false,
                 StartedAt = DateTime.Now,
@@ -592,7 +633,14 @@ namespace Yi.Abp.Domain.Managers
             {
                 try
                 {
-                    await InsertLogInShortUowAsync(log);
+                    if (!hasExistingLog)
+                    {
+                        await InsertLogInShortUowAsync(log);
+                    }
+                    else
+                    {
+                        await UpdateLogInShortUowAsync(log);
+                    }
 
                     // 1. 校验并安全解压历史备份包（支持 0 文件空目录备份）
                     await RunStepAsync(log, steps, UpgradeStatusEnum.Pending, "校验并解压历史备份包", async () =>
@@ -757,7 +805,10 @@ namespace Yi.Abp.Domain.Managers
             finally
             {
                 SafeDeleteDirectory(stagingDir);
-                serviceLock.Release();
+                if (ownsLock)
+                {
+                    _lockRegistry.Release(service.Id);
+                }
             }
         }
 
@@ -1278,22 +1329,27 @@ namespace Yi.Abp.Domain.Managers
             Func<Task<string>> action,
             Action? onFailure = null)
         {
-            log.Status = stage;
-            await UpdateLogInShortUowAsync(log);
-
             var record = new UpgradeStepRecord
             {
                 StepName = stepName,
                 Stage = stage.ToString(),
-                StartedAt = DateTime.Now
+                StartedAt = DateTime.Now,
+                FinishedAt = null,
+                IsSuccess = false,
+                Message = "执行中..."
             };
+
+            // 阶段开始前即通过短非事务 UoW 落库 Status 与进行中步骤，确保前端 1s 轮询 /progress 实时可见当前步骤与健康观察倒计时
+            steps.Add(record);
+            log.Status = stage;
+            log.StepsLogJson = SerializeJson(steps);
+            await UpdateLogInShortUowAsync(log);
 
             try
             {
                 record.Message = await action();
                 record.IsSuccess = true;
                 record.FinishedAt = DateTime.Now;
-                steps.Add(record);
                 log.StepsLogJson = SerializeJson(steps);
                 await UpdateLogInShortUowAsync(log);
             }
@@ -1303,7 +1359,6 @@ namespace Yi.Abp.Domain.Managers
                 record.IsSuccess = false;
                 record.Message = ex.Message;
                 record.FinishedAt = DateTime.Now;
-                steps.Add(record);
                 log.StepsLogJson = SerializeJson(steps);
                 throw;
             }

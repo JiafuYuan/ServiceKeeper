@@ -156,3 +156,64 @@ export const validateConfigJson = (serviceId: string, content: string) => {
     }
   );
 };
+
+export interface ConfigDiffLine {
+  type: "Unchanged" | "Added" | "Removed";
+  leftLineNumber?: number | null;
+  rightLineNumber?: number | null;
+  text: string;
+}
+
+export interface ConfigDiffResult {
+  leftRelativePath: string;
+  rightRelativePath: string;
+  leftContent: string;
+  rightContent: string;
+  leftEncoding: string;
+  rightEncoding: string;
+  addedLineCount: number;
+  removedLineCount: number;
+  isFallbackDiff: boolean;
+  lines: ConfigDiffLine[];
+}
+
+export interface RestoreConfigBackupPayload {
+  targetRelativePath: string;
+  backupRelativePath: string;
+}
+
+export interface RestoreConfigBackupResult {
+  targetRelativePath: string;
+  restoredFromBackup: string;
+  newBackupRelativePath?: string | null;
+  savedAt: string;
+  serviceIsRunning: boolean;
+  suggestRestart: boolean;
+}
+
+/** 对比同服务下两个配置文件的行级差异 */
+export const diffConfigFiles = (
+  serviceId: string,
+  leftRelativePath: string,
+  rightRelativePath: string
+) => {
+  return http.request<{ data: ConfigDiffResult }>(
+    "get",
+    `/service-config/${serviceId}/diff`,
+    {
+      params: { leftRelativePath, rightRelativePath }
+    }
+  );
+};
+
+/** 一键还原同目录合法 .bak 备份（还原前先自动备份当前现网） */
+export const restoreConfigBackup = (
+  serviceId: string,
+  data: RestoreConfigBackupPayload
+) => {
+  return http.request<{ data: RestoreConfigBackupResult }>(
+    "post",
+    `/service-config/${serviceId}/restore-backup`,
+    { data }
+  );
+};

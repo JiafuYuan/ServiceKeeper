@@ -1,12 +1,15 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using SqlSugar;
 using Volo.Abp;
 using Volo.Abp.Application.Dtos;
 using Volo.Abp.Application.Services;
 using Volo.Abp.Guids;
+using Volo.Abp.Uow;
 using Volo.Abp.Users;
 using Yi.Abp.Application.Contracts.Dtos.Keeper;
 using Yi.Abp.Application.Contracts.IServices;
@@ -27,6 +30,8 @@ namespace Yi.Abp.Application.Services
     [Route("api/app/managed-service")]
     public class ManagedServiceAppService : ApplicationService, IManagedServiceAppService
     {
+        private const int UploadStreamBufferSize = 81920;
+
         private static readonly string[] DefaultPreservePatterns =
         [
             "appsettings.json",
@@ -43,7 +48,12 @@ namespace Yi.Abp.Application.Services
         private readonly IPathGuard _pathGuard;
         private readonly IServiceMonitorStore _monitorStore;
         private readonly IAlertDispatcher _alertDispatcher;
+        private readonly IStartupProgramDetector _startupProgramDetector;
+        private readonly IPackageValidator _packageValidator;
+        private readonly IUnitOfWorkManager? _unitOfWorkManager;
+        private readonly Func<DateTime> _utcClock;
 
+        [ActivatorUtilitiesConstructor]
         public ManagedServiceAppService(
             ISqlSugarRepository<ManagedServiceEntity, Guid> repository,
             INssmExecutor nssmExecutor,
@@ -52,7 +62,39 @@ namespace Yi.Abp.Application.Services
             IOptions<ServiceKeeperOptions> options,
             IPathGuard pathGuard,
             IServiceMonitorStore monitorStore,
-            IAlertDispatcher alertDispatcher)
+            IAlertDispatcher alertDispatcher,
+            IStartupProgramDetector startupProgramDetector,
+            IPackageValidator packageValidator,
+            IUnitOfWorkManager unitOfWorkManager)
+            : this(
+                repository,
+                nssmExecutor,
+                guidGenerator,
+                currentUser,
+                options,
+                pathGuard,
+                monitorStore,
+                alertDispatcher,
+                startupProgramDetector,
+                packageValidator,
+                unitOfWorkManager,
+                utcClock: null)
+        {
+        }
+
+        internal ManagedServiceAppService(
+            ISqlSugarRepository<ManagedServiceEntity, Guid> repository,
+            INssmExecutor nssmExecutor,
+            IGuidGenerator guidGenerator,
+            ICurrentUser currentUser,
+            IOptions<ServiceKeeperOptions> options,
+            IPathGuard pathGuard,
+            IServiceMonitorStore monitorStore,
+            IAlertDispatcher alertDispatcher,
+            IStartupProgramDetector? startupProgramDetector = null,
+            IPackageValidator? packageValidator = null,
+            IUnitOfWorkManager? unitOfWorkManager = null,
+            Func<DateTime>? utcClock = null)
         {
             _repository = repository;
             _nssmExecutor = nssmExecutor;
@@ -62,6 +104,10 @@ namespace Yi.Abp.Application.Services
             _pathGuard = pathGuard;
             _monitorStore = monitorStore;
             _alertDispatcher = alertDispatcher;
+            _startupProgramDetector = startupProgramDetector ?? new StartupProgramDetector();
+            _packageValidator = packageValidator ?? new ZipPackageValidator(pathGuard, options);
+            _unitOfWorkManager = unitOfWorkManager;
+            _utcClock = utcClock ?? (() => DateTime.UtcNow);
         }
 
         [HttpGet]
@@ -397,6 +443,261 @@ namespace Yi.Abp.Application.Services
             return MapToDto(entity);
         }
 
+        [HttpGet("detect-startup")]
+        [Permission(ServiceKeeperPermissions.ServiceList)]
+        public Task<StartupProgramDetectionDto> DetectStartupAsync([FromQuery] string workDirectory)
+        {
+            var result = _startupProgramDetector.DetectInDirectory(workDirectory);
+            return Task.FromResult(new StartupProgramDetectionDto
+            {
+                WorkDirectory = result.WorkDirectory,
+                DirectoryExists = result.DirectoryExists,
+                IsTruncated = result.IsTruncated,
+                ScannedFileCount = result.ScannedFileCount,
+                Candidates = result.Candidates.Select(MapCandidateToDto).ToList()
+            });
+        }
+
+        [HttpPost("upload-bootstrap-package")]
+        [Permission(ServiceKeeperPermissions.ServiceAdd)]
+        public async Task<BootstrapUploadedPackageDto> UploadBootstrapPackageAsync(IFormFile file)
+        {
+            if (file == null || file.Length <= 0)
+            {
+                throw new UserFriendlyException("请上传非空的 .zip 程序压缩包文件。");
+            }
+
+            var rawFileName = Path.GetFileName(file.FileName ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(rawFileName) ||
+                !rawFileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UserFriendlyException("仅支持上传 .zip 格式的程序压缩包文件。");
+            }
+
+            var maxPackageBytes = _options.GetMaxPackageSizeBytes();
+            if (file.Length > maxPackageBytes)
+            {
+                throw new UserFriendlyException(
+                    $"压缩包大小超过配置上限（{_options.MaxPackageSizeMb} MB）。");
+            }
+
+            var packagesRoot = Path.TrimEndingDirectorySeparator(_options.ResolvePackagesRootDir());
+            CleanupExpiredBootstrapPackagesBestEffort(packagesRoot);
+
+            var bootstrapDir = Path.GetFullPath(Path.Combine(packagesRoot, "bootstrap"));
+            if (!_pathGuard.IsPathWithinRoot(bootstrapDir, packagesRoot, allowEqual: false) ||
+                FileSystemCleanupHelper.IsReparsePoint(bootstrapDir))
+            {
+                throw new UserFriendlyException("安全拦截：bootstrap 上传目录越出 packages 根目录边界或为符号链接。");
+            }
+
+            Directory.CreateDirectory(bootstrapDir);
+
+            var packageToken = Guid.NewGuid().ToString("N");
+            var safeFileName = ServiceUpgradeAppService.SanitizeZipFileName(rawFileName);
+            var savedFilePath = Path.GetFullPath(Path.Combine(bootstrapDir, $"{packageToken}_{safeFileName}"));
+
+            if (!_pathGuard.IsPathWithinRoot(savedFilePath, bootstrapDir, allowEqual: false))
+            {
+                throw new UserFriendlyException("安全拦截：上传文件路径越出受控目录边界。");
+            }
+
+            try
+            {
+                long totalWritten = 0;
+                var buffer = new byte[UploadStreamBufferSize];
+                await using (var inputStream = file.OpenReadStream())
+                await using (var outputStream = new FileStream(
+                    savedFilePath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    UploadStreamBufferSize,
+                    useAsync: true))
+                {
+                    int bytesRead;
+                    while ((bytesRead = await inputStream.ReadAsync(buffer.AsMemory(0, buffer.Length))) > 0)
+                    {
+                        totalWritten += bytesRead;
+                        if (totalWritten > maxPackageBytes)
+                        {
+                            throw new UserFriendlyException(
+                                $"压缩包大小超过配置上限（{_options.MaxPackageSizeMb} MB），已中止接收并清理残片。");
+                        }
+
+                        await outputStream.WriteAsync(buffer.AsMemory(0, bytesRead));
+                    }
+                }
+
+                var validation = await _packageValidator.ValidateAsync(savedFilePath, stripTopLevelDirectory: false);
+                var candidates = _startupProgramDetector.DetectInEntries(validation.FileRelativePaths);
+                var candidatesWhenStripped = validation.SuggestedStripTopLevel
+                    ? _startupProgramDetector.DetectInEntries(StripTopLevelFromPaths(validation.FileRelativePaths))
+                    : candidates;
+
+                return new BootstrapUploadedPackageDto
+                {
+                    PackageToken = packageToken,
+                    FileName = safeFileName,
+                    SizeBytes = validation.SizeBytes,
+                    Sha256 = validation.Sha256,
+                    EntryCount = validation.EntryCount,
+                    TopLevelEntries = validation.TopLevelEntries,
+                    SuggestedStripTopLevel = validation.SuggestedStripTopLevel,
+                    Candidates = candidates.Select(MapCandidateToDto).ToList(),
+                    CandidatesWhenStripped = candidatesWhenStripped.Select(MapCandidateToDto).ToList()
+                };
+            }
+            catch
+            {
+                FileSystemCleanupHelper.SafeDeleteFile(savedFilePath);
+                throw;
+            }
+        }
+
+        [HttpPost("create-from-package")]
+        [Permission(ServiceKeeperPermissions.ServiceAdd)]
+        [UnitOfWork(IsDisabled = true)]
+        public async Task<ManagedServiceDto> CreateFromPackageAsync([FromBody] CreateServiceFromPackageInput input)
+        {
+            if (input == null)
+            {
+                throw new UserFriendlyException("请求参数不能为空。");
+            }
+
+            var serviceName = (input.ServiceName ?? string.Empty).Trim();
+            ValidateInput(input, serviceName);
+
+            var rawWorkDir = (input.WorkDirectory ?? string.Empty).Trim();
+            ValidateBootstrapWorkDirectorySafety(rawWorkDir);
+            var fullWorkDir = Path.TrimEndingDirectorySeparator(NssmExecutor.ValidateWorkDirectory(rawWorkDir));
+
+            // 校验日志路径（即使新建目录尚未存在，仍严格拦截越出工作目录与白名单的外部路径）
+            _ = _pathGuard.ResolveAndGuardLogPath(fullWorkDir, input.StdoutLogPath, "stdout.log");
+            _ = _pathGuard.ResolveAndGuardLogPath(fullWorkDir, input.StderrLogPath, "stderr.log");
+
+            var packagesRoot = Path.TrimEndingDirectorySeparator(_options.ResolvePackagesRootDir());
+            CleanupExpiredBootstrapPackagesBestEffort(packagesRoot);
+            var bootstrapZipPath = ResolveControlledBootstrapPackagePath(packagesRoot, input.PackageToken);
+
+            // 校验目标工作目录及现有祖先均非 ReparsePoint/Junction，且目标不能是已存在文件或非空目录
+            EnsureNoReparsePointOnTargetOrAncestors(fullWorkDir);
+
+            if (File.Exists(fullWorkDir))
+            {
+                throw new UserFriendlyException($"目标工作目录路径已存在同名文件：{fullWorkDir}");
+            }
+
+            var workDirExistedBefore = Directory.Exists(fullWorkDir);
+            if (workDirExistedBefore)
+            {
+                if (Directory.EnumerateFileSystemEntries(fullWorkDir).Any())
+                {
+                    throw new UserFriendlyException(
+                        "目标工作目录已存在且非空，为防止误覆盖宿主机已有程序，请选择空目录或新建目录路径。");
+                }
+            }
+
+            var normalizedName = ManagedServiceEntity.NormalizeServiceName(serviceName);
+
+            // 1. 短 UoW 预检服务名是否重复（避免无效解压和磁盘写入）
+            var activeDuplicate = await CheckActiveServiceNameExistsInShortUowAsync(normalizedName);
+            if (activeDuplicate)
+            {
+                throw new UserFriendlyException($"服务名 \"{serviceName}\" 已存在（服务名不区分大小写），请使用其他服务名。");
+            }
+
+            var stagingDir = Path.GetFullPath(Path.Combine(packagesRoot, "staging", $"bootstrap-{Guid.NewGuid():N}"));
+            if (!_pathGuard.IsPathWithinRoot(stagingDir, packagesRoot, allowEqual: false))
+            {
+                throw new UserFriendlyException("安全拦截：解压暂存目录越出 packages 根目录边界。");
+            }
+
+            var firstNonExistentAncestor = workDirExistedBefore ? null : FindFirstNonExistentAncestor(fullWorkDir);
+            var touchedWorkDir = false;
+
+            try
+            {
+                // 2. 解压至 staging 暂存目录
+                var extractResult = await _packageValidator.ValidateAndExtractAsync(
+                    bootstrapZipPath,
+                    stagingDir,
+                    input.StripTopLevelDirectory);
+
+                // 3. 部署至目标工作目录（部署前再次核验目标目录非 ReparsePoint 且为空）
+                EnsureNoReparsePointOnTargetOrAncestors(fullWorkDir);
+                if (Directory.Exists(fullWorkDir) && Directory.EnumerateFileSystemEntries(fullWorkDir).Any())
+                {
+                    throw new UserFriendlyException("目标工作目录在部署前变为非空，已中止操作以防覆盖已有文件。");
+                }
+
+                Directory.CreateDirectory(fullWorkDir);
+                touchedWorkDir = true;
+
+                foreach (var relPath in extractResult.ExtractedFileRelativePaths)
+                {
+                    var sourcePath = Path.GetFullPath(Path.Combine(stagingDir, relPath.Replace('/', Path.DirectorySeparatorChar)));
+                    var destResolved = _pathGuard.ResolveFilePath(fullWorkDir, relPath);
+                    var destParent = Path.GetDirectoryName(destResolved.FullPath);
+                    if (!string.IsNullOrWhiteSpace(destParent))
+                    {
+                        Directory.CreateDirectory(destParent);
+                    }
+
+                    File.Copy(sourcePath, destResolved.FullPath, overwrite: true);
+                }
+
+                // 4. 短事务 UoW 复核不重复、清理同名软删墓碑并写入 Sk_ManagedService（绝不调用 nssm install）
+                var stdoutPath = ResolveDefaultLogPath(input.StdoutLogPath, fullWorkDir, "stdout.log");
+                var stderrPath = ResolveDefaultLogPath(input.StderrLogPath, fullWorkDir, "stderr.log");
+                var preserveJson = NormalizePreservePatternsJson(input.PreservePatterns, input.PreservePatternsJson);
+                var isWebDir = input.DeployMode == ServiceDeployModeEnum.WebDirectory;
+
+                var entity = new ManagedServiceEntity(_guidGenerator.Create())
+                {
+                    ServiceName = serviceName,
+                    DeployMode = input.DeployMode,
+                    DisplayName = input.DisplayName.Trim(),
+                    Description = string.IsNullOrWhiteSpace(input.Description) ? null : input.Description.Trim(),
+                    WorkDirectory = fullWorkDir,
+                    ExecutablePath = isWebDir ? string.Empty : input.ExecutablePath.Trim(),
+                    Arguments = isWebDir || string.IsNullOrWhiteSpace(input.Arguments) ? null : input.Arguments.Trim(),
+                    StdoutLogPath = stdoutPath,
+                    StderrLogPath = stderrPath,
+                    PreservePatternsJson = preserveJson,
+                    StopTimeoutSeconds = input.StopTimeoutSeconds > 0 ? input.StopTimeoutSeconds : _options.DefaultStopTimeoutSeconds,
+                    HealthCheckSeconds = input.HealthCheckSeconds > 0 ? input.HealthCheckSeconds : _options.DefaultHealthCheckSeconds,
+                    AutoRollbackOnFail = input.AutoRollbackOnFail,
+                    MonitorEnabled = !isWebDir && input.MonitorEnabled,
+                    CurrentVersion = string.IsNullOrWhiteSpace(input.CurrentVersion) ? null : input.CurrentVersion.Trim(),
+                    LastKnownStatus = isWebDir ? ServiceStatusEnum.Unknown : ServiceStatusEnum.NotInstalled,
+                    CreationTime = DateTime.Now,
+                    CreatorId = _currentUser.Id
+                };
+
+                await InsertServiceEntityInShortTransactionUowAsync(entity, normalizedName, serviceName);
+
+                // 5. 成功后删除已消费的 bootstrap 上传包
+                FileSystemCleanupHelper.SafeDeleteFile(bootstrapZipPath);
+
+                return MapToDto(entity);
+            }
+            catch
+            {
+                // 任何部署或入库失败均彻底回滚本次新建目录/已写入文件，不留残骸
+                if (touchedWorkDir)
+                {
+                    RollbackDeployedWorkDirectory(fullWorkDir, workDirExistedBefore, firstNonExistentAncestor);
+                }
+
+                throw;
+            }
+            finally
+            {
+                FileSystemCleanupHelper.SafeDeleteDirectory(stagingDir);
+            }
+        }
+
         private static TimeSpan ResolveExpectedMaintenanceWindow(ManagedServiceEntity entity)
         {
             return TimeSpan.FromSeconds(Math.Max(60, entity.StopTimeoutSeconds + 30));
@@ -626,6 +927,339 @@ namespace Yi.Abp.Application.Services
                 CreationTime = entity.CreationTime,
                 LastModificationTime = entity.LastModificationTime
             };
+        }
+
+        private static StartupProgramCandidateDto MapCandidateToDto(StartupProgramCandidate candidate)
+        {
+            return new StartupProgramCandidateDto
+            {
+                Kind = candidate.Kind,
+                DisplayName = candidate.DisplayName,
+                RelativePath = candidate.RelativePath,
+                ExecutablePath = candidate.ExecutablePath,
+                Arguments = candidate.Arguments,
+                IsRecommended = candidate.IsRecommended,
+                Reason = candidate.Reason
+            };
+        }
+
+        private static IEnumerable<string> StripTopLevelFromPaths(IEnumerable<string> relativePaths)
+        {
+            foreach (var raw in relativePaths)
+            {
+                var normalized = raw.Replace('\\', '/').Trim('/');
+                var slash = normalized.IndexOf('/');
+                if (slash > 0 && slash < normalized.Length - 1)
+                {
+                    yield return normalized[(slash + 1)..];
+                }
+            }
+        }
+
+        private string ResolveControlledBootstrapPackagePath(string packagesRoot, string? packageToken)
+        {
+            if (string.IsNullOrWhiteSpace(packageToken) ||
+                !Guid.TryParseExact(packageToken.Trim(), "N", out var parsedGuid))
+            {
+                throw new UserFriendlyException("非法的压缩包令牌 PackageToken，请重新上传压缩包。");
+            }
+
+            var normalizedToken = parsedGuid.ToString("N");
+            var bootstrapDir = Path.GetFullPath(Path.Combine(packagesRoot, "bootstrap"));
+            if (!_pathGuard.IsPathWithinRoot(bootstrapDir, packagesRoot, allowEqual: false) ||
+                !Directory.Exists(bootstrapDir) ||
+                FileSystemCleanupHelper.IsReparsePoint(bootstrapDir))
+            {
+                throw new UserFriendlyException("未找到已上传的建服压缩包，请重新上传。");
+            }
+
+            var prefix = normalizedToken + "_";
+            var matches = Directory.EnumerateFiles(bootstrapDir, $"{prefix}*.zip", SearchOption.TopDirectoryOnly).ToList();
+            if (matches.Count != 1)
+            {
+                throw new UserFriendlyException("压缩包令牌不存在或已失效，请重新上传压缩包。");
+            }
+
+            var matchedPath = Path.GetFullPath(matches[0]);
+            if (!_pathGuard.IsPathWithinRoot(matchedPath, bootstrapDir, allowEqual: false) ||
+                FileSystemCleanupHelper.IsReparsePoint(matchedPath))
+            {
+                throw new UserFriendlyException("安全拦截：建服压缩包路径不合法，已拒绝执行。");
+            }
+
+            return matchedPath;
+        }
+
+        private void CleanupExpiredBootstrapPackagesBestEffort(string packagesRoot)
+        {
+            try
+            {
+                var bootstrapDir = Path.GetFullPath(Path.Combine(packagesRoot, "bootstrap"));
+                if (!_pathGuard.IsPathWithinRoot(bootstrapDir, packagesRoot, allowEqual: false) ||
+                    !Directory.Exists(bootstrapDir) ||
+                    FileSystemCleanupHelper.IsReparsePoint(bootstrapDir))
+                {
+                    return;
+                }
+
+                var cutoffUtc = _utcClock() - _options.GetUploadPackageTtl();
+                foreach (var file in new DirectoryInfo(bootstrapDir).EnumerateFiles("*.zip"))
+                {
+                    if (FileSystemCleanupHelper.IsReparsePoint(file.FullName))
+                    {
+                        continue;
+                    }
+
+                    if (file.LastWriteTimeUtc < cutoffUtc)
+                    {
+                        FileSystemCleanupHelper.SafeDeleteFile(file.FullName);
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup
+            }
+        }
+
+        private void ValidateBootstrapWorkDirectorySafety(string rawWorkDir)
+        {
+            StartupProgramDetector.RejectDeviceNamespacePrefix(rawWorkDir, "工作目录");
+
+            var root = Path.GetPathRoot(rawWorkDir);
+            if (string.IsNullOrEmpty(root))
+            {
+                throw new UserFriendlyException("工作目录必须为合法的绝对路径。");
+            }
+
+            var isDrivePrefix = rawWorkDir.Length >= 2 &&
+                                char.IsLetter(rawWorkDir[0]) &&
+                                rawWorkDir[1] == ':';
+            var colonCheckStart = isDrivePrefix ? 2 : 0;
+            if (rawWorkDir.IndexOf(':', colonCheckStart) >= 0)
+            {
+                throw new UserFriendlyException("安全拦截：工作目录不允许包含冒号(:)/ADS 备用数据流。");
+            }
+
+            var remainder = rawWorkDir[root.Length..];
+            if (!string.IsNullOrWhiteSpace(remainder))
+            {
+                _ = _pathGuard.ValidateRelativeSegments(remainder);
+            }
+        }
+
+        private static void EnsureNoReparsePointOnTargetOrAncestors(string fullWorkDir)
+        {
+            var root = Path.GetPathRoot(fullWorkDir);
+            if (string.IsNullOrEmpty(root))
+            {
+                return;
+            }
+
+            var relative = Path.GetRelativePath(root, fullWorkDir);
+            if (relative == ".")
+            {
+                return;
+            }
+
+            var current = root;
+            foreach (var segment in relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, segment);
+                if (!Directory.Exists(current) && !File.Exists(current))
+                {
+                    break;
+                }
+
+                if (FileSystemCleanupHelper.IsReparsePoint(current))
+                {
+                    throw new UserFriendlyException(
+                        $"安全拦截：工作目录路径包含符号链接或目录联接（{current}），已拒绝操作。");
+                }
+            }
+        }
+
+        private static string? FindFirstNonExistentAncestor(string fullWorkDir)
+        {
+            var root = Path.GetPathRoot(fullWorkDir);
+            if (string.IsNullOrEmpty(root))
+            {
+                return null;
+            }
+
+            var relative = Path.GetRelativePath(root, fullWorkDir);
+            if (relative == ".")
+            {
+                return null;
+            }
+
+            var current = root;
+            foreach (var segment in relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, segment);
+                if (!Directory.Exists(current))
+                {
+                    return current;
+                }
+            }
+
+            return null;
+        }
+
+        private static void RollbackDeployedWorkDirectory(
+            string fullWorkDir,
+            bool workDirExistedBefore,
+            string? firstNonExistentAncestor)
+        {
+            try
+            {
+                if (!Directory.Exists(fullWorkDir) || FileSystemCleanupHelper.IsReparsePoint(fullWorkDir))
+                {
+                    return;
+                }
+
+                if (!workDirExistedBefore)
+                {
+                    FileSystemCleanupHelper.SafeDeleteDirectory(fullWorkDir);
+
+                    // 向上清理本次一并新建的空父目录（止步于 firstNonExistentAncestor）
+                    if (!string.IsNullOrWhiteSpace(firstNonExistentAncestor))
+                    {
+                        var current = Path.GetDirectoryName(fullWorkDir);
+                        var stopFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(firstNonExistentAncestor));
+                        while (!string.IsNullOrWhiteSpace(current))
+                        {
+                            var normalizedCurrent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current));
+                            if (Directory.Exists(normalizedCurrent) &&
+                                !FileSystemCleanupHelper.IsReparsePoint(normalizedCurrent) &&
+                                !Directory.EnumerateFileSystemEntries(normalizedCurrent).Any())
+                            {
+                                try
+                                {
+                                    Directory.Delete(normalizedCurrent, recursive: false);
+                                }
+                                catch
+                                {
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                break;
+                            }
+
+                            if (string.Equals(normalizedCurrent, stopFull, StringComparison.OrdinalIgnoreCase))
+                            {
+                                break;
+                            }
+
+                            current = Path.GetDirectoryName(normalizedCurrent);
+                        }
+                    }
+                }
+                else
+                {
+                    // 原先存在空目录：仅清理本次写入的子文件/子目录，保持原空目录本身存在
+                    foreach (var entry in new DirectoryInfo(fullWorkDir).EnumerateFileSystemInfos())
+                    {
+                        if (entry is DirectoryInfo subDir)
+                        {
+                            FileSystemCleanupHelper.SafeDeleteDirectory(subDir.FullName);
+                        }
+                        else
+                        {
+                            FileSystemCleanupHelper.SafeDeleteFile(entry.FullName);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略回滚清理次生异常
+            }
+        }
+
+        private async Task<bool> CheckActiveServiceNameExistsInShortUowAsync(string normalizedName)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                var db = _repository._Db;
+                return await db.Queryable<ManagedServiceEntity>()
+                    .Where(x => !x.IsDeleted &&
+                                (x.NormalizedServiceName == normalizedName ||
+                                 x.ServiceName.ToUpper() == normalizedName))
+                    .AnyAsync();
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            var dbCtx = await _repository.GetDbContextAsync();
+            var exists = await dbCtx.Queryable<ManagedServiceEntity>()
+                .Where(x => !x.IsDeleted &&
+                            (x.NormalizedServiceName == normalizedName ||
+                             x.ServiceName.ToUpper() == normalizedName))
+                .AnyAsync();
+            await uow.CompleteAsync(CancellationToken.None);
+            return exists;
+        }
+
+        private async Task InsertServiceEntityInShortTransactionUowAsync(
+            ManagedServiceEntity entity,
+            string normalizedName,
+            string serviceName)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                var db = _repository._Db;
+                await ExecuteInTransactionAsync(db, async () =>
+                {
+                    var activeExists = await db.Queryable<ManagedServiceEntity>()
+                        .Where(x => !x.IsDeleted &&
+                                    (x.NormalizedServiceName == normalizedName ||
+                                     x.ServiceName.ToUpper() == normalizedName))
+                        .AnyAsync();
+                    if (activeExists)
+                    {
+                        throw new UserFriendlyException($"服务名 \"{serviceName}\" 已存在（服务名不区分大小写），请使用其他服务名。");
+                    }
+
+                    await db.Deleteable<ManagedServiceEntity>()
+                        .Where(x => x.IsDeleted &&
+                                    (x.NormalizedServiceName == normalizedName ||
+                                     x.ServiceName.ToUpper() == normalizedName))
+                        .ExecuteCommandAsync();
+
+                    await _repository.InsertAsync(entity);
+                });
+                return;
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = true },
+                requiresNew: true);
+            var dbCtx = await _repository.GetDbContextAsync();
+            await ExecuteInTransactionAsync(dbCtx, async () =>
+            {
+                var activeExists = await dbCtx.Queryable<ManagedServiceEntity>()
+                    .Where(x => !x.IsDeleted &&
+                                (x.NormalizedServiceName == normalizedName ||
+                                 x.ServiceName.ToUpper() == normalizedName))
+                    .AnyAsync();
+                if (activeExists)
+                {
+                    throw new UserFriendlyException($"服务名 \"{serviceName}\" 已存在（服务名不区分大小写），请使用其他服务名。");
+                }
+
+                await dbCtx.Deleteable<ManagedServiceEntity>()
+                    .Where(x => x.IsDeleted &&
+                                (x.NormalizedServiceName == normalizedName ||
+                                 x.ServiceName.ToUpper() == normalizedName))
+                    .ExecuteCommandAsync();
+
+                await _repository.InsertAsync(entity);
+            });
+            await uow.CompleteAsync(CancellationToken.None);
         }
     }
 }

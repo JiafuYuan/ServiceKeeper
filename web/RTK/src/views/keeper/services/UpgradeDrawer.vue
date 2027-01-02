@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from "vue";
+import { ref, computed, watch, onBeforeUnmount, onDeactivated } from "vue";
 import { ElMessageBox, type UploadRequestOptions } from "element-plus";
 import { message } from "@/utils/message";
 import PreservePickerDialog from "./PreservePickerDialog.vue";
@@ -9,9 +9,10 @@ import {
 } from "@/api/keeper/service";
 import {
   uploadUpgradePackage,
-  executeServiceUpgrade,
+  executeServiceUpgradeAsync,
+  getUpgradeLogProgress,
   type UploadedPackageInfo,
-  type ServiceUpgradeLogDetail,
+  type UpgradeProgressInfo,
   type UpgradeStatus
 } from "@/api/keeper/upgrade";
 
@@ -34,8 +35,9 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "update:visible", val: boolean): void;
-  (e: "completed", detail: ServiceUpgradeLogDetail): void;
+  (e: "completed", progress: UpgradeProgressInfo): void;
   (e: "preserve-updated"): void;
+  (e: "open-config-diff", payload: { serviceId: string; relativePath: string }): void;
 }>();
 
 const drawerVisible = computed({
@@ -60,9 +62,50 @@ const isWebDirectory = computed(
   () => props.service?.deployMode === "WebDirectory"
 );
 
-const executing = ref(false);
+const submitting = ref(false);
 const executeError = ref("");
-const executionResult = ref<ServiceUpgradeLogDetail | null>(null);
+const activeLogId = ref("");
+const progressInfo = ref<UpgradeProgressInfo | null>(null);
+const isPolling = ref(false);
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+let pollInFlight = false;
+
+const executing = computed(
+  () =>
+    submitting.value ||
+    (progressInfo.value !== null && !progressInfo.value.isTerminal)
+);
+
+const stageDefinitions = computed(() => [
+  { key: "Pending", title: "准备校验" },
+  { key: "Stopping", title: isWebDirectory.value ? "停服(跳过)" : "停止服务" },
+  { key: "BackingUp", title: "日期备份" },
+  { key: "Deploying", title: "目录部署" },
+  { key: "Starting", title: isWebDirectory.value ? "启动(跳过)" : "启动服务" },
+  { key: "HealthChecking", title: isWebDirectory.value ? "健康检查(跳过)" : "健康观察" }
+]);
+
+const activeStepIndex = computed(() => {
+  if (!progressInfo.value) return 0;
+  if (progressInfo.value.status === "Succeeded") return 6;
+  return Math.max(0, Math.min(5, progressInfo.value.currentStageIndex));
+});
+
+const processStepStatus = computed<"process" | "finish" | "error" | "wait">(
+  () => {
+    const status = progressInfo.value?.status;
+    if (!status) return "process";
+    if (status === "Succeeded") return "finish";
+    if (status === "Failed" || status === "RolledBack") return "error";
+    return "process";
+  }
+);
+
+const firstNewConfigFile = computed(() => {
+  const skipped = progressInfo.value?.skippedFiles || [];
+  const matched = skipped.find(item => Boolean(item.newFileRelativePath));
+  return matched?.relativePath || "";
+});
 
 const statusTagMap: Record<
   UpgradeStatus,
@@ -117,7 +160,58 @@ function actionLabel(action: string): {
   return { label: action, type: "primary" };
 }
 
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  isPolling.value = false;
+  pollInFlight = false;
+}
+
+async function pollProgressOnce(logId: string) {
+  if (pollInFlight || !logId) return;
+  pollInFlight = true;
+  try {
+    const res = await getUpgradeLogProgress(logId);
+    const data = res.data;
+    progressInfo.value = data;
+
+    if (data.isTerminal) {
+      stopPolling();
+      if (data.status === "Succeeded") {
+        message(`服务「${data.serviceName}」升级成功`, { type: "success" });
+      } else if (data.status === "RolledBack") {
+        message("升级健康检查未通过，已自动回滚并恢复旧版本运行", {
+          type: "warning"
+        });
+      } else {
+        message(data.errorMessage || "升级执行失败，请查看步骤明细", {
+          type: "error"
+        });
+      }
+      emit("completed", data);
+    }
+  } catch (err: any) {
+    // 瞬时查询错误不崩溃页面，保留当前进度等待下次轮询或展示提示
+    executeError.value = extractErrorMessage(err, "轮询升级进度失败");
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+function startPolling(logId: string) {
+  stopPolling();
+  activeLogId.value = logId;
+  isPolling.value = true;
+  void pollProgressOnce(logId);
+  pollTimer = setInterval(() => {
+    void pollProgressOnce(logId);
+  }, 1000);
+}
+
 function resetState() {
+  stopPolling();
   uploading.value = false;
   uploadProgress.value = 0;
   uploadError.value = "";
@@ -126,9 +220,10 @@ function resetState() {
   stripTopLevelDirectory.value = false;
   autoRollbackOnFail.value = props.service?.autoRollbackOnFail ?? true;
   incrementalOverlay.value = false;
-  executing.value = false;
+  submitting.value = false;
   executeError.value = "";
-  executionResult.value = null;
+  activeLogId.value = "";
+  progressInfo.value = null;
   activePreservePatterns.value = [...(props.service?.preservePatterns || [])];
 }
 
@@ -163,7 +258,7 @@ async function handleUploadRequest(options: UploadRequestOptions) {
   uploadProgress.value = 0;
   uploadError.value = "";
   uploadedPkg.value = null;
-  executionResult.value = null;
+  progressInfo.value = null;
   executeError.value = "";
 
   try {
@@ -216,58 +311,85 @@ async function handleExecuteUpgrade() {
     return;
   }
 
-  executing.value = true;
+  submitting.value = true;
   executeError.value = "";
-  executionResult.value = null;
+  progressInfo.value = null;
 
   try {
-    const res = await executeServiceUpgrade(props.service.id, {
+    const res = await executeServiceUpgradeAsync(props.service.id, {
       packageToken: uploadedPkg.value.packageToken,
       targetVersion: targetVersion.value.trim() || undefined,
       stripTopLevelDirectory: stripTopLevelDirectory.value,
       autoRollbackOnFail: autoRollbackOnFail.value,
       incrementalOverlay: incrementalOverlay.value
     });
-    executionResult.value = res.data;
 
-    if (res.data.status === "Succeeded") {
-      message(`服务「${props.service.serviceName}」升级成功`, {
-        type: "success"
-      });
-    } else if (res.data.status === "RolledBack") {
-      message(
-        `升级健康检查未通过，已自动回滚并恢复旧版本运行`,
-        { type: "warning" }
-      );
-    } else {
-      message(res.data.errorMessage || "升级执行失败，请查看步骤明细", {
-        type: "error"
-      });
-    }
+    const accepted = res.data;
+    progressInfo.value = {
+      upgradeLogId: accepted.upgradeLogId,
+      serviceId: accepted.serviceId,
+      serviceName: accepted.serviceName,
+      operationType: accepted.operationType,
+      status: accepted.status,
+      isTerminal: false,
+      currentStageIndex: 0,
+      totalStages: 6,
+      healthCheckSeconds: isWebDirectory.value
+        ? 0
+        : (props.service.healthCheckSeconds ?? 15),
+      healthCheckRemainingSeconds: null,
+      autoRolledBack: false,
+      durationMs: 0,
+      startedAt: accepted.startedAt,
+      steps: [],
+      skippedFiles: []
+    };
 
-    emit("completed", res.data);
+    startPolling(accepted.upgradeLogId);
   } catch (err: any) {
-    executeError.value = extractErrorMessage(err, "执行安全升级失败");
+    executeError.value = extractErrorMessage(err, "提交异步升级任务失败");
   } finally {
-    executing.value = false;
+    submitting.value = false;
   }
+}
+
+function handleGoCompareNew(relativePath?: string) {
+  if (!props.service) return;
+  const targetRel = relativePath || firstNewConfigFile.value;
+  if (!targetRel) return;
+  emit("open-config-diff", {
+    serviceId: props.service.id,
+    relativePath: targetRel
+  });
 }
 
 watch(
   () => [props.visible, props.service?.id] as const,
   ([visible, svcId]) => {
+    if (!visible) {
+      stopPolling();
+      return;
+    }
     if (visible && svcId) {
       resetState();
     }
   }
 );
+
+onBeforeUnmount(() => {
+  stopPolling();
+});
+
+onDeactivated(() => {
+  stopPolling();
+});
 </script>
 
 <template>
   <el-drawer
     v-model="drawerVisible"
     :title="`安全升级 · ${service?.serviceName || ''}${service?.displayName ? ` (${service.displayName})` : ''}`"
-    size="720px"
+    size="760px"
     destroy-on-close
   >
     <div v-if="service" class="flex flex-col gap-4">
@@ -465,14 +587,18 @@ watch(
           </el-form-item>
         </el-form>
 
-        <div class="flex justify-end">
+        <div class="flex items-center justify-between gap-2">
+          <span v-if="isPolling" class="text-xs text-blue-500">
+            后台任务执行中（每秒自动刷新进度，关闭抽屉不会中断升级）
+          </span>
+          <span v-else />
           <el-button
             type="primary"
             :loading="executing"
-            :disabled="!uploadedPkg || uploading"
+            :disabled="!uploadedPkg || uploading || executing"
             @click="handleExecuteUpgrade"
           >
-            开始安全升级
+            {{ executing ? "升级执行中..." : "开始安全升级" }}
           </el-button>
         </div>
 
@@ -485,53 +611,115 @@ watch(
         />
       </div>
 
-      <!-- 执行结果与步骤时间轴 -->
+      <!-- 第三步：实时 6 阶段进度与执行结果 -->
       <div
-        v-if="executionResult"
+        v-if="progressInfo"
         class="border border-gray-200 dark:border-gray-700 rounded p-3 flex flex-col gap-3"
       >
-        <div class="flex items-center justify-between gap-2">
-          <div class="text-sm font-medium">3. 升级执行结果</div>
-          <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-sm font-medium">3. 实时执行进度与结果</div>
+          <div class="flex flex-wrap items-center gap-2">
             <el-tag
-              :type="statusTagMap[executionResult.status]?.type ?? 'info'"
+              :type="statusTagMap[progressInfo.status]?.type ?? 'info'"
               size="small"
             >
-              {{ statusTagMap[executionResult.status]?.label ?? executionResult.status }}
+              {{ statusTagMap[progressInfo.status]?.label ?? progressInfo.status }}
             </el-tag>
             <el-tag
-              v-if="executionResult.autoRolledBack"
+              v-if="
+                progressInfo.status === 'HealthChecking' &&
+                progressInfo.healthCheckRemainingSeconds != null
+              "
+              type="warning"
+              effect="dark"
+              size="small"
+            >
+              健康观察倒计时：{{ progressInfo.healthCheckRemainingSeconds }}s / {{ progressInfo.healthCheckSeconds }}s
+            </el-tag>
+            <el-tag
+              v-if="progressInfo.autoRolledBack"
               size="small"
               type="warning"
             >
               已触发自动回滚
             </el-tag>
             <span class="text-xs text-gray-500">
-              耗时 {{ formatDuration(executionResult.durationMs) }}
+              耗时 {{ formatDuration(progressInfo.durationMs) }}
             </span>
           </div>
         </div>
 
+        <!-- 6 阶段可视化进度条 -->
+        <el-steps
+          :active="activeStepIndex"
+          :process-status="processStepStatus"
+          finish-status="success"
+          align-center
+          simple
+        >
+          <el-step
+            v-for="stage in stageDefinitions"
+            :key="stage.key"
+            :title="stage.title"
+          />
+        </el-steps>
+
+        <!-- 终态结果卡片 -->
         <el-alert
-          v-if="executionResult.errorMessage"
-          :type="executionResult.autoRolledBack ? 'warning' : 'error'"
+          v-if="progressInfo.isTerminal"
+          :type="
+            progressInfo.status === 'Succeeded'
+              ? 'success'
+              : progressInfo.autoRolledBack
+                ? 'warning'
+                : 'error'
+          "
           show-icon
           :closable="false"
-          :title="executionResult.errorMessage"
+          :title="
+            progressInfo.status === 'Succeeded'
+              ? `升级已完成（总耗时 ${formatDuration(progressInfo.durationMs)}）`
+              : progressInfo.autoRolledBack
+                ? '升级未通过健康检查，已自动回滚至本次日期备份并恢复运行'
+                : '升级执行失败'
+          "
+          :description="progressInfo.errorMessage || undefined"
         />
 
-        <div v-if="executionResult.backupPath" class="text-xs text-gray-500 break-all">
-          本次日期备份目录：<code class="font-mono">{{ executionResult.backupPath }}</code>
+        <div
+          v-if="progressInfo.isTerminal && firstNewConfigFile"
+          class="flex items-center justify-between gap-2 px-3 py-2 rounded bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-xs"
+        >
+          <span class="text-amber-700 dark:text-amber-300">
+            检测到保留配置文件已另存新版参考（<code>.new</code>），建议对比并按需合并新配置项。
+          </span>
+          <el-button
+            type="warning"
+            size="small"
+            @click="handleGoCompareNew()"
+          >
+            前往配置对比 .new
+          </el-button>
         </div>
 
-        <!-- 步骤时间轴 -->
+        <div v-if="progressInfo.backupPath" class="text-xs text-gray-500 break-all">
+          本次日期备份目录：<code class="font-mono">{{ progressInfo.backupPath }}</code>
+        </div>
+
+        <!-- 实时步骤时间轴 -->
         <div>
           <div class="text-xs font-medium text-gray-500 mb-2">阶段步骤时间轴</div>
-          <el-timeline>
+          <el-timeline v-if="progressInfo.steps.length > 0">
             <el-timeline-item
-              v-for="(step, idx) in executionResult.steps"
+              v-for="(step, idx) in progressInfo.steps"
               :key="idx"
-              :type="step.isSuccess ? 'success' : 'danger'"
+              :type="
+                step.isCompleted === false
+                  ? 'primary'
+                  : step.isSuccess
+                    ? 'success'
+                    : 'danger'
+              "
               :timestamp="`${step.startedAt} · ${formatDuration(step.durationMs)}`"
             >
               <div class="text-xs font-medium">
@@ -539,38 +727,59 @@ watch(
                 <el-tag size="small" effect="plain" class="ml-1.5">
                   {{ step.stage }}
                 </el-tag>
+                <el-tag
+                  v-if="step.isCompleted === false"
+                  size="small"
+                  type="primary"
+                  effect="light"
+                  class="ml-1.5"
+                >
+                  执行中
+                </el-tag>
               </div>
               <div class="text-xs text-gray-500 mt-0.5 break-all">
                 {{ step.message }}
               </div>
             </el-timeline-item>
           </el-timeline>
+          <div v-else class="text-xs text-gray-400">正在等待后台执行器写入首条步骤...</div>
         </div>
 
         <!-- 保留文件与 .new 清单 -->
-        <div>
+        <div v-if="progressInfo.isTerminal || progressInfo.skippedFiles.length > 0">
           <div class="text-xs font-medium text-gray-500 mb-2">
-            保留白名单跳过与 .new 参考清单（共 {{ executionResult.skippedFiles.length }} 项）
+            保留白名单跳过与 .new 参考清单（共 {{ progressInfo.skippedFiles.length }} 项）
           </div>
           <el-table
-            v-if="executionResult.skippedFiles.length > 0"
-            :data="executionResult.skippedFiles"
+            v-if="progressInfo.skippedFiles.length > 0"
+            :data="progressInfo.skippedFiles"
             size="small"
             border
           >
-            <el-table-column label="现网保留文件" prop="relativePath" min-width="180" />
-            <el-table-column label="处理动作" width="160">
+            <el-table-column label="现网保留文件" prop="relativePath" min-width="165" />
+            <el-table-column label="处理动作" width="155">
               <template #default="{ row }">
                 <el-tag :type="actionLabel(row.action).type" size="small">
                   {{ actionLabel(row.action).label }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="新版本参考文件 (.new)" prop="newFileRelativePath" min-width="180">
+            <el-table-column label="新版本参考文件 (.new)" prop="newFileRelativePath" min-width="175">
               <template #default="{ row }">
-                <code v-if="row.newFileRelativePath" class="font-mono text-xs">
-                  {{ row.newFileRelativePath }}
-                </code>
+                <div v-if="row.newFileRelativePath" class="flex items-center justify-between gap-2">
+                  <code class="font-mono text-xs truncate">
+                    {{ row.newFileRelativePath }}
+                  </code>
+                  <el-button
+                    v-if="progressInfo.isTerminal"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="handleGoCompareNew(row.relativePath)"
+                  >
+                    对比
+                  </el-button>
+                </div>
                 <span v-else class="text-gray-400">-</span>
               </template>
             </el-table-column>

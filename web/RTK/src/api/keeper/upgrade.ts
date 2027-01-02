@@ -55,8 +55,9 @@ export interface UpgradeStepItem {
   stepName: string;
   stage: string;
   startedAt: string;
-  finishedAt: string;
+  finishedAt?: string | null;
   durationMs: number;
+  isCompleted?: boolean;
   isSuccess: boolean;
   message: string;
 }
@@ -103,6 +104,50 @@ export interface UpgradeLogQueryParams {
   keyword?: string;
   skipCount?: number;
   maxResultCount?: number;
+}
+
+export interface UpgradeAsyncAccepted {
+  upgradeLogId: string;
+  serviceId: string;
+  serviceName: string;
+  operationType: UpgradeOperationType;
+  status: UpgradeStatus;
+  startedAt: string;
+}
+
+export interface UpgradeProgressInfo {
+  upgradeLogId: string;
+  serviceId: string;
+  serviceName: string;
+  operationType: UpgradeOperationType;
+  status: UpgradeStatus;
+  isTerminal: boolean;
+  currentStageIndex: number;
+  totalStages: number;
+  healthCheckSeconds: number;
+  healthCheckRemainingSeconds?: number | null;
+  backupPath?: string | null;
+  autoRolledBack: boolean;
+  errorMessage?: string | null;
+  durationMs: number;
+  startedAt: string;
+  finishedAt?: string | null;
+  targetVersion?: string | null;
+  packageFileName?: string | null;
+  steps: UpgradeStepItem[];
+  skippedFiles: SkippedPreserveFileItem[];
+}
+
+export const TERMINAL_UPGRADE_STATUSES: UpgradeStatus[] = [
+  "Succeeded",
+  "Failed",
+  "RolledBack"
+];
+
+export function isTerminalUpgradeStatus(status?: string | null): boolean {
+  return Boolean(
+    status && TERMINAL_UPGRADE_STATUSES.includes(status as UpgradeStatus)
+  );
 }
 
 /** 上传并安全预检 .zip 升级包 */
@@ -184,5 +229,37 @@ export const getUpgradeLogDetail = (id: string) => {
   return http.request<{ data: ServiceUpgradeLogDetail }>(
     "get",
     `/service-upgrade/logs/${id}`
+  );
+};
+
+/** 异步触发安全升级（立即返回 Pending + UpgradeLogId） */
+export const executeServiceUpgradeAsync = (
+  serviceId: string,
+  data: ExecuteUpgradePayload
+) => {
+  return http.request<{ data: UpgradeAsyncAccepted }>(
+    "post",
+    `/service-upgrade/${serviceId}/execute-async`,
+    { data }
+  );
+};
+
+/** 异步触发历史备份回滚（立即返回 Pending + UpgradeLogId） */
+export const rollbackServiceAsync = (
+  serviceId: string,
+  data: ExecuteRollbackPayload
+) => {
+  return http.request<{ data: UpgradeAsyncAccepted }>(
+    "post",
+    `/service-upgrade/${serviceId}/rollback-async`,
+    { data }
+  );
+};
+
+/** 实时查询升级 / 回滚执行进度与健康观察倒计时 */
+export const getUpgradeLogProgress = (id: string) => {
+  return http.request<{ data: UpgradeProgressInfo }>(
+    "get",
+    `/service-upgrade/logs/${id}/progress`
   );
 };

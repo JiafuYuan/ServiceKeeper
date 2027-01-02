@@ -19,5 +19,9 @@ namespace Yi.Abp.Application.Contracts.IServices
         Task<SaveConfigFileResultDto> SaveFileAsync(Guid serviceId, SaveConfigFileInput input);
 
         Task<JsonValidationResultDto> ValidateJsonAsync(Guid serviceId, ValidateJsonInput input);
+
+        Task<ConfigDiffDto> DiffAsync(Guid serviceId, string leftRelativePath, string rightRelativePath);
+
+        Task<RestoreConfigBackupResultDto> RestoreBackupAsync(Guid serviceId, RestoreConfigBackupInput input);
     }
 }

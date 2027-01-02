@@ -1,6 +1,8 @@
-﻿using Volo.Abp.Caching;
+﻿using Microsoft.Extensions.DependencyInjection;
+using Volo.Abp.Caching;
 using Volo.Abp.Domain;
 using Volo.Abp.Modularity;
+using Yi.Abp.Domain.Managers;
 using Yi.Abp.Domain.Shared;
 using Yi.Framework.AuditLogging.Domain;
 using Yi.Framework.Mapster;
@@ -22,5 +24,11 @@ namespace Yi.Abp.Domain
         )]
     public class YiAbpDomainModule : AbpModule
     {
+        public override void ConfigureServices(ServiceConfigurationContext context)
+        {
+            context.Services.AddSingleton<UpgradeBackgroundRunner>();
+            context.Services.AddSingleton<IUpgradeBackgroundRunner>(sp =>
+                sp.GetRequiredService<UpgradeBackgroundRunner>());
+        }
     }
 }
