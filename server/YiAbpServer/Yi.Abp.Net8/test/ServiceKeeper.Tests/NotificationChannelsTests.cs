@@ -655,6 +655,92 @@ public class NotificationChannelsTests
         Assert.Contains(NotificationConfigSanitizer.SecretMask, r2.ErrorMessage!);
     }
 
+    // ==================== 8. Truncated Non-2xx Marker Preservation (M4 Minor-New-1) ====================
+
+    [Fact]
+    public async Task ImWebhookChannel_Http500With70KbBody_PreservesTruncatedMarkerAtEndAndRedactsSecrets()
+    {
+        const string secret = "SEC-im-500-secret-xyz";
+        const string accessToken = "im-access-token-999";
+        var prefix = $"Gateway error calling https://oapi.dingtalk.com/robot/send?access_token={accessToken}&secret={secret} detail=";
+        var body70Kb = prefix + new string('X', 70 * 1024);
+
+        var handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StringContent(body70Kb, Encoding.UTF8, "text/plain")
+            });
+
+        var channel = new ImWebhookNotificationChannel(
+            new StubHttpClientFactory(handler),
+            NullLogger<ImWebhookNotificationChannel>.Instance);
+
+        var entity = new NotificationChannelEntity(Guid.NewGuid())
+        {
+            Name = "钉钉70KB错误响应测试",
+            ChannelType = NotificationChannelTypeEnum.DingTalk,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = $"https://oapi.dingtalk.com/robot/send?access_token={accessToken}",
+                secret
+            })
+        };
+
+        var result = await channel.SendAsync(entity, CreateSampleMessage());
+
+        Assert.False(result.IsSuccess);
+        Assert.NotNull(result.ErrorMessage);
+        Assert.Contains("HTTP 500", result.ErrorMessage!);
+        Assert.EndsWith(" [响应体已截断]", result.ErrorMessage!, StringComparison.Ordinal);
+        Assert.DoesNotContain(secret, result.ErrorMessage!);
+        Assert.DoesNotContain(accessToken, result.ErrorMessage!);
+        Assert.Contains(NotificationConfigSanitizer.SecretMask, result.ErrorMessage!);
+    }
+
+    [Fact]
+    public async Task CustomWebhookChannel_Http500With70KbBody_PreservesTruncatedMarkerAtEndAndRedactsSecrets()
+    {
+        const string apiKeyParam = "custom-query-key-777";
+        const string authHeader = "Bearer CustomHugeErrorToken888";
+        var prefix = $"Upstream 500 on https://hooks.internal.local/v1/alert?api_key={apiKeyParam} auth={authHeader} payload=";
+        var body70Kb = prefix + new string('Y', 70 * 1024);
+
+        var handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StringContent(body70Kb, Encoding.UTF8, "text/plain")
+            });
+
+        var channel = new CustomWebhookNotificationChannel(
+            new StubHttpClientFactory(handler),
+            NullLogger<CustomWebhookNotificationChannel>.Instance);
+
+        var entity = new NotificationChannelEntity(Guid.NewGuid())
+        {
+            Name = "自定义Webhook70KB错误响应测试",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = $"https://hooks.internal.local/v1/alert?api_key={apiKeyParam}",
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["Authorization"] = authHeader
+                }
+            })
+        };
+
+        var result = await channel.SendAsync(entity, CreateSampleMessage());
+
+        Assert.False(result.IsSuccess);
+        Assert.NotNull(result.ErrorMessage);
+        Assert.Contains("HTTP 500", result.ErrorMessage!);
+        Assert.EndsWith(" [响应体已截断]", result.ErrorMessage!, StringComparison.Ordinal);
+        Assert.DoesNotContain(apiKeyParam, result.ErrorMessage!);
+        Assert.DoesNotContain(authHeader, result.ErrorMessage!);
+        Assert.Contains(NotificationConfigSanitizer.SecretMask, result.ErrorMessage!);
+    }
+
     // ==================== Test Doubles ====================
 
     private sealed class RecordingSmtpTransport : ISmtpClientTransport

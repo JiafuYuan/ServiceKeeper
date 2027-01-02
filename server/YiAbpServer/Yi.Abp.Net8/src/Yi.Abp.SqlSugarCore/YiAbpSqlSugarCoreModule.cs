@@ -29,6 +29,7 @@ namespace Yi.Abp.SqlsugarCore
             context.Services.AddYiDbContext<YiDbContext>();
             context.Services.AddTransient<ISqlSugarSchemaMigration, ManagedServiceNormalizedNameMigration>();
             context.Services.AddTransient<ISqlSugarSchemaMigration, ManagedServiceOpsHardeningMigration>();
+            context.Services.AddTransient<ISqlSugarSchemaMigration, NotificationSecretEncryptionMigration>();
         }
     }
 }

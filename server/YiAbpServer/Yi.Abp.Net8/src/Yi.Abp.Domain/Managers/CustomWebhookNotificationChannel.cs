@@ -27,14 +27,24 @@ namespace Yi.Abp.Domain.Managers
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly INotificationSecretProtector _secretProtector;
         private readonly ILogger<CustomWebhookNotificationChannel> _logger;
 
         public CustomWebhookNotificationChannel(
             IHttpClientFactory httpClientFactory,
+            INotificationSecretProtector secretProtector,
             ILogger<CustomWebhookNotificationChannel> logger)
         {
             _httpClientFactory = httpClientFactory;
+            _secretProtector = secretProtector;
             _logger = logger;
+        }
+
+        internal CustomWebhookNotificationChannel(
+            IHttpClientFactory httpClientFactory,
+            ILogger<CustomWebhookNotificationChannel> logger)
+            : this(httpClientFactory, PassThroughNotificationSecretProtector.Instance, logger)
+        {
         }
 
         public bool CanHandle(NotificationChannelTypeEnum channelType)
@@ -56,14 +66,24 @@ namespace Yi.Abp.Domain.Managers
                     secretsToRedact.Add(config.WebhookUrl);
                 }
 
+                Dictionary<string, string>? resolvedHeaders = null;
                 if (config.Headers != null)
                 {
+                    resolvedHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
                     foreach (var kv in config.Headers)
                     {
+                        var resolvedValue = kv.Value;
                         if (NotificationConfigSanitizer.IsSensitiveHeaderName(kv.Key) && !string.IsNullOrEmpty(kv.Value))
                         {
                             secretsToRedact.Add(kv.Value);
+                            resolvedValue = _secretProtector.Unprotect(kv.Value);
+                            if (!string.IsNullOrEmpty(resolvedValue))
+                            {
+                                secretsToRedact.Add(resolvedValue);
+                            }
                         }
+
+                        resolvedHeaders[kv.Key] = resolvedValue;
                     }
                 }
 
@@ -79,9 +99,9 @@ namespace Yi.Abp.Domain.Managers
                 content.Headers.ContentType = MediaTypeHeaderValue.Parse(config.ContentType);
                 request.Content = content;
 
-                if (config.Headers != null)
+                if (resolvedHeaders != null)
                 {
-                    foreach (var kv in config.Headers)
+                    foreach (var kv in resolvedHeaders)
                     {
                         if (string.Equals(kv.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))
                         {
@@ -104,11 +124,15 @@ namespace Yi.Abp.Domain.Managers
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    var rawSnippet = boundedBody.IsTruncated ? $"{boundedBody.Content} [响应体已截断]" : boundedBody.Content;
-                    var snippet = NotificationConfigSanitizer.RedactErrorMessage(rawSnippet, secretsToRedact.ToArray());
+                    var snippet = NotificationConfigSanitizer.RedactErrorMessage(boundedBody.Content, secretsToRedact.ToArray());
                     if (snippet.Length > 500)
                     {
                         snippet = snippet[..500] + "...";
+                    }
+
+                    if (boundedBody.IsTruncated)
+                    {
+                        snippet = $"{snippet} [响应体已截断]";
                     }
 
                     return new NotificationSendResult

@@ -16,6 +16,7 @@ Windows 服务托管、运行监控、安全升级与多渠道告警平台（.NE
 - **默认管理员账号**：`admin` / `123456`（首次登录建议及时修改）
 - **运行期目录**（自动锚定至 `Yi.Abp.Web.exe` 所在目录，兼容 Windows Service）：
   - `data/servicekeeper.db`：SQLite 数据库（首次启动自动 CodeFirst 建表与幂等种子初始化）
+  - `data/keys/`：ASP.NET Core DataProtection 持久化密钥环（Windows 下通过本机 DPAPI 保护，用于静态加密数据库内的通知渠道凭据；跨机迁移数据库时由于本机 DPAPI 密钥无法跨机解密，请在迁移后的通知设置页面重新填写并保存密钥）
   - `logs/`：ServiceKeeper 自身运行日志
   - `backups/`：各托管服务日期备份归档
   - `packages/`：升级包沙箱与暂存目录
@@ -23,10 +24,10 @@ Windows 服务托管、运行监控、安全升级与多渠道告警平台（.NE
 
 ## Windows 一键打包
 
-在仓库根目录执行：
+在仓库根目录执行（默认强制执行前端 `pnpm typecheck` 与后端全量 `dotnet test` 发版质量门禁，任一失败立即中止构建，且自动剔除 `data\keys\` 与数据库等运行期文件）：
 
 ```powershell
-# 默认框架依赖发布至 dist\ServiceKeeper（需目标机安装 .NET 8 ASP.NET Core Runtime）
+# 默认框架依赖发布至 dist\ServiceKeeper（含完整质量门禁，需目标机安装 .NET 8 ASP.NET Core Runtime）
 .\scripts\build-windows.ps1
 
 # 独立发布（内置 .NET 运行时，目标机免安装 .NET）
@@ -34,6 +35,9 @@ Windows 服务托管、运行监控、安全升级与多渠道告警平台（.NE
 
 # 指定输出目录或跳过前端编译
 .\scripts\build-windows.ps1 -OutputDir "D:\Release\ServiceKeeper" -SkipFrontend
+
+# 仅本地快速调试时显式跳过质量门禁（正式发版不建议跳过）
+.\scripts\build-windows.ps1 -SkipChecks
 ```
 
 ## Windows Service 安装与卸载
@@ -58,9 +62,10 @@ Windows 服务托管、运行监控、安全升级与多渠道告警平台（.NE
 ## 本地开发与测试
 
 ```powershell
-# 前端构建并同步至后端 wwwroot
+# 前端类型检查、构建并同步至后端 wwwroot
 cd web\RTK
 pnpm install
+pnpm typecheck
 pnpm build:wwwroot
 
 # 后端构建与全量单元测试

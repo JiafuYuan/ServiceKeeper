@@ -232,6 +232,10 @@ export function useFile(treeRef: Ref) {
     onSearch();
   }
 
+  function handleSelectionChange(_val: any) {
+    // 保留表格多选事件占位，供后续批量操作扩展
+  }
+
   async function onSearch() {
     loading.value = true;
     const { data } = await getFileRecords(toRaw(form));
@@ -331,6 +335,7 @@ export function useFile(treeRef: Ref) {
     handleDelete,
     transformI18n,
     handleSortChange,
+    handleSelectionChange,
     handleSizeChange,
     handleCurrentChange
   };

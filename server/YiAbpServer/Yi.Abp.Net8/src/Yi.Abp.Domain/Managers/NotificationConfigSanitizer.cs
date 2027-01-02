@@ -157,13 +157,14 @@ namespace Yi.Abp.Domain.Managers
         }
 
         /// <summary>
-        /// 创建或编辑通知渠道时，合并保留原有密钥并执行严格参数校验，返回规范化配置 JSON
+        /// 创建或编辑通知渠道时，合并保留原有密钥、执行严格参数校验并可选加密敏感字段，返回规范化配置 JSON
         /// </summary>
         public static string MergeAndValidateConfigJson(
             NotificationChannelTypeEnum channelType,
             string? incomingConfigJson,
             NotificationChannelTypeEnum? existingChannelType = null,
-            string? existingConfigJson = null)
+            string? existingConfigJson = null,
+            INotificationSecretProtector? secretProtector = null)
         {
             if (string.IsNullOrWhiteSpace(incomingConfigJson))
             {
@@ -179,12 +180,29 @@ namespace Yi.Abp.Domain.Managers
                 case NotificationChannelTypeEnum.Smtp:
                 {
                     var incoming = DeserializeRequired<SmtpChannelConfig>(incomingConfigJson, "SMTP");
-                    if (canPreserveExisting)
+                    string? preservedProtectedPassword = null;
+
+                    if (canPreserveExisting && IsSecretPlaceholderOrEmpty(incoming.Password))
                     {
                         var existing = TryDeserialize<SmtpChannelConfig>(existingConfigJson);
-                        if (existing != null && IsSecretPlaceholderOrEmpty(incoming.Password))
+                        if (existing != null && !string.IsNullOrEmpty(existing.Password))
                         {
-                            incoming.Password = existing.Password;
+                            if (secretProtector != null)
+                            {
+                                var plainExisting = secretProtector.Unprotect(existing.Password);
+                                incoming.Password = plainExisting;
+                                preservedProtectedPassword = secretProtector.IsProtected(existing.Password)
+                                    ? existing.Password
+                                    : null;
+                            }
+                            else
+                            {
+                                incoming.Password = existing.Password;
+                            }
+                        }
+                        else
+                        {
+                            incoming.Password = null;
                         }
                     }
                     else if (string.Equals(incoming.Password?.Trim(), SecretMask, StringComparison.Ordinal))
@@ -193,6 +211,11 @@ namespace Yi.Abp.Domain.Managers
                     }
 
                     var normalized = ValidateAndNormalizeSmtpConfig(incoming);
+                    if (secretProtector != null && !string.IsNullOrEmpty(normalized.Password))
+                    {
+                        normalized.Password = preservedProtectedPassword ?? secretProtector.Protect(normalized.Password);
+                    }
+
                     return JsonSerializer.Serialize(normalized, WriteJsonOptions);
                 }
 
@@ -201,12 +224,29 @@ namespace Yi.Abp.Domain.Managers
                 case NotificationChannelTypeEnum.WeCom:
                 {
                     var incoming = DeserializeRequired<ImWebhookChannelConfig>(incomingConfigJson, channelType.ToString());
-                    if (canPreserveExisting)
+                    string? preservedProtectedSecret = null;
+
+                    if (canPreserveExisting && IsSecretPlaceholderOrEmpty(incoming.Secret))
                     {
                         var existing = TryDeserialize<ImWebhookChannelConfig>(existingConfigJson);
-                        if (existing != null && IsSecretPlaceholderOrEmpty(incoming.Secret))
+                        if (existing != null && !string.IsNullOrEmpty(existing.Secret))
                         {
-                            incoming.Secret = existing.Secret;
+                            if (secretProtector != null)
+                            {
+                                var plainExisting = secretProtector.Unprotect(existing.Secret);
+                                incoming.Secret = plainExisting;
+                                preservedProtectedSecret = secretProtector.IsProtected(existing.Secret)
+                                    ? existing.Secret
+                                    : null;
+                            }
+                            else
+                            {
+                                incoming.Secret = existing.Secret;
+                            }
+                        }
+                        else
+                        {
+                            incoming.Secret = null;
                         }
                     }
                     else if (string.Equals(incoming.Secret?.Trim(), SecretMask, StringComparison.Ordinal))
@@ -215,12 +255,19 @@ namespace Yi.Abp.Domain.Managers
                     }
 
                     var normalized = ValidateAndNormalizeImWebhookConfig(incoming);
+                    if (secretProtector != null && !string.IsNullOrEmpty(normalized.Secret))
+                    {
+                        normalized.Secret = preservedProtectedSecret ?? secretProtector.Protect(normalized.Secret);
+                    }
+
                     return JsonSerializer.Serialize(normalized, WriteJsonOptions);
                 }
 
                 case NotificationChannelTypeEnum.CustomWebhook:
                 {
                     var incoming = DeserializeRequired<CustomWebhookChannelConfig>(incomingConfigJson, "CustomWebhook");
+                    Dictionary<string, string>? preservedProtectedHeaders = null;
+
                     if (incoming.Headers != null && incoming.Headers.Count > 0)
                     {
                         Dictionary<string, string>? existingLookup = null;
@@ -238,6 +285,7 @@ namespace Yi.Abp.Domain.Managers
                         }
 
                         var mergedHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+                        preservedProtectedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         foreach (var kv in incoming.Headers)
                         {
                             var key = kv.Key;
@@ -249,7 +297,20 @@ namespace Yi.Abp.Domain.Managers
                                     existingLookup != null &&
                                     existingLookup.TryGetValue(key, out var existingVal))
                                 {
-                                    mergedHeaders[key] = existingVal;
+                                    if (secretProtector != null && !string.IsNullOrEmpty(existingVal))
+                                    {
+                                        var plainExisting = secretProtector.Unprotect(existingVal);
+                                        mergedHeaders[key] = plainExisting;
+                                        if (secretProtector.IsProtected(existingVal))
+                                        {
+                                            preservedProtectedHeaders[key.Trim()] = existingVal;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        mergedHeaders[key] = existingVal;
+                                    }
+
                                     continue;
                                 }
 
@@ -267,11 +328,125 @@ namespace Yi.Abp.Domain.Managers
                     }
 
                     var normalized = ValidateAndNormalizeCustomWebhookConfig(incoming);
+                    if (secretProtector != null && normalized.Headers != null && normalized.Headers.Count > 0)
+                    {
+                        var protectedHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+                        foreach (var kv in normalized.Headers)
+                        {
+                            if (IsSensitiveHeaderName(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+                            {
+                                protectedHeaders[kv.Key] =
+                                    preservedProtectedHeaders != null &&
+                                    preservedProtectedHeaders.TryGetValue(kv.Key, out var preservedVal)
+                                        ? preservedVal
+                                        : secretProtector.Protect(kv.Value);
+                            }
+                            else
+                            {
+                                protectedHeaders[kv.Key] = kv.Value;
+                            }
+                        }
+
+                        normalized.Headers = protectedHeaders;
+                    }
+
                     return JsonSerializer.Serialize(normalized, WriteJsonOptions);
                 }
 
                 default:
                     throw new UserFriendlyException($"不支持的通知渠道类型：{channelType}。");
+            }
+        }
+
+        /// <summary>
+        /// 尝试将配置 JSON 中未带 enc:v1: 前缀的明文敏感字段就地加密（供启动兼容迁移幂等调用）
+        /// </summary>
+        public static bool TryEncryptPlaintextSecrets(
+            NotificationChannelTypeEnum channelType,
+            string? configJson,
+            INotificationSecretProtector secretProtector,
+            out string encryptedConfigJson)
+        {
+            ArgumentNullException.ThrowIfNull(secretProtector);
+
+            encryptedConfigJson = configJson ?? "{}";
+            if (string.IsNullOrWhiteSpace(configJson))
+            {
+                return false;
+            }
+
+            switch (channelType)
+            {
+                case NotificationChannelTypeEnum.Smtp:
+                {
+                    var cfg = TryDeserialize<SmtpChannelConfig>(configJson);
+                    if (cfg == null ||
+                        string.IsNullOrEmpty(cfg.Password) ||
+                        secretProtector.IsProtected(cfg.Password))
+                    {
+                        return false;
+                    }
+
+                    cfg.Password = secretProtector.Protect(cfg.Password);
+                    encryptedConfigJson = JsonSerializer.Serialize(cfg, WriteJsonOptions);
+                    return true;
+                }
+
+                case NotificationChannelTypeEnum.Feishu:
+                case NotificationChannelTypeEnum.DingTalk:
+                case NotificationChannelTypeEnum.WeCom:
+                {
+                    var cfg = TryDeserialize<ImWebhookChannelConfig>(configJson);
+                    if (cfg == null ||
+                        string.IsNullOrEmpty(cfg.Secret) ||
+                        secretProtector.IsProtected(cfg.Secret))
+                    {
+                        return false;
+                    }
+
+                    cfg.Secret = secretProtector.Protect(cfg.Secret);
+                    encryptedConfigJson = JsonSerializer.Serialize(cfg, WriteJsonOptions);
+                    return true;
+                }
+
+                case NotificationChannelTypeEnum.CustomWebhook:
+                {
+                    var cfg = TryDeserialize<CustomWebhookChannelConfig>(configJson);
+                    if (cfg?.Headers == null || cfg.Headers.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    var changed = false;
+                    var updatedHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var kv in cfg.Headers)
+                    {
+                        var val = kv.Value ?? string.Empty;
+                        if (IsSensitiveHeaderName(kv.Key) &&
+                            !string.IsNullOrEmpty(val) &&
+                            !secretProtector.IsProtected(val))
+                        {
+                            updatedHeaders[kv.Key] = secretProtector.Protect(val);
+                            changed = true;
+                        }
+                        else
+                        {
+                            updatedHeaders[kv.Key] = val;
+                        }
+                    }
+
+                    if (!changed)
+                    {
+                        return false;
+                    }
+
+                    cfg.Headers = updatedHeaders;
+                    encryptedConfigJson = JsonSerializer.Serialize(cfg, WriteJsonOptions);
+                    return true;
+                }
+
+                default:
+                    return false;
             }
         }
 

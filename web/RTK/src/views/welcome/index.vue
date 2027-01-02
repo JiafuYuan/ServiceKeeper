@@ -4,8 +4,10 @@ import { useRouter } from "vue-router";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import {
   getMonitorOverview,
+  getSecurityStatus,
   pollMonitorNow,
-  type MonitorOverview
+  type MonitorOverview,
+  type SecurityStatus
 } from "@/api/keeper/monitor";
 import type { ServiceStatus } from "@/api/keeper/service";
 
@@ -17,6 +19,7 @@ const router = useRouter();
 const loading = ref(false);
 const polling = ref(false);
 const overview = ref<MonitorOverview | null>(null);
+const securityStatus = ref<SecurityStatus | null>(null);
 
 const statusMap: Record<
   ServiceStatus,
@@ -137,13 +140,54 @@ async function handlePollNow() {
   }
 }
 
+async function loadSecurityStatus() {
+  try {
+    const res = await getSecurityStatus();
+    securityStatus.value = res.data;
+  } catch {
+    /* 安全检查失败时不阻塞首页展示 */
+  }
+}
+
+function goChangePassword() {
+  void router.push({
+    path: "/account-settings",
+    query: { tab: "accountManagement" }
+  });
+}
+
 onMounted(() => {
   void loadOverview();
+  void loadSecurityStatus();
 });
 </script>
 
 <template>
   <div v-loading="loading" class="p-1">
+    <!-- 管理员默认初始密码安全风险横幅 -->
+    <el-alert
+      v-if="securityStatus?.isUsingDefaultAdminPassword"
+      class="mb-4"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="检测到管理员账号仍在使用默认初始密码，存在安全风险，请立即修改密码"
+    >
+      <template #default>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <span>
+            {{
+              securityStatus.message ||
+              "检测到管理员账号仍在使用默认初始密码，存在安全风险，请立即修改密码。"
+            }}
+          </span>
+          <el-button type="warning" size="small" @click="goChangePassword">
+            立即修改密码
+          </el-button>
+        </div>
+      </template>
+    </el-alert>
+
     <!-- 顶部 NSSM 与后台监控引擎状态横幅 -->
     <el-alert
       v-if="overview"

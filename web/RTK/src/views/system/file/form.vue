@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { ref, reactive } from "vue";
-import type { FormInstance, FormRules, UploadProps } from "element-plus";
+import type {
+  FormInstance,
+  FormRules,
+  UploadProps,
+  UploadRawFile
+} from "element-plus";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { formRules } from "./utils/rule";
 import { FormProps } from "./utils/types";
@@ -16,7 +21,9 @@ const props = withDefaults(defineProps<FormProps>(), {
     fileSize: "",
     fileExtension: "",
     fileGuidName: "",
+    version: "",
     tag: "",
+    remark: "",
     isActive: true,
     isAuthorization: true
   })
@@ -38,7 +45,7 @@ const upload = ref<any>();
 
 const handleExceed: UploadProps["onExceed"] = files => {
   upload.value!.clearFiles();
-  const file = files[0];
+  const file = files[0] as UploadRawFile;
   file.uid = genFileId();
   upload.value!.handleStart(file);
 };

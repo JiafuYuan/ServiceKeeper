@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { ref, onBeforeMount } from "vue";
 import { ReText } from "@/components/ReText";
 import Profile from "./components/Profile.vue";
@@ -23,6 +23,7 @@ defineOptions({
   name: "AccountSettings"
 });
 
+const route = useRoute();
 const router = useRouter();
 const isOpen = ref(deviceDetection() ? false : true);
 const { $storage } = useGlobal<GlobalPropertiesApi>();
@@ -61,7 +62,12 @@ const panes = [
     component: AccountManagement
   }
 ];
-const witchPane = ref("profile");
+const initialTab =
+  typeof route.query.tab === "string" &&
+  panes.some(item => item.key === route.query.tab)
+    ? route.query.tab
+    : "profile";
+const witchPane = ref(initialTab);
 
 getUserProfile().then(res => {
   userInfo.value = res.data.user;

@@ -3,8 +3,9 @@
 .SYNOPSIS
     ServiceKeeper Windows 一键单体打包脚本
 .DESCRIPTION
-    构建 Vue3 前端并同步至 Yi.Abp.Web\wwwroot，发布 .NET 8 后端至输出目录，
-    自动复制 tools\nssm.exe 与安装/卸载/部署说明脚本，清理意外带入的运行期数据文件并校验发布清单。
+    默认执行发版质量门禁（前端 pnpm typecheck 与后端全量 dotnet test，可通过 -SkipChecks 跳过），
+    随后构建 Vue3 前端并同步至 Yi.Abp.Web\wwwroot，发布 .NET 8 后端至输出目录，
+    自动复制 tools\nssm.exe 与安装/卸载/部署说明脚本，清理意外带入的运行期数据、密钥环与日志目录并校验发布清单。
 #>
 [CmdletBinding()]
 param(
@@ -12,7 +13,8 @@ param(
     [string]$Runtime = "win-x64",
     [switch]$SelfContained = $false,
     [string]$OutputDir = "",
-    [switch]$SkipFrontend = $false
+    [switch]$SkipFrontend = $false,
+    [switch]$SkipChecks = $false
 )
 
 Set-StrictMode -Version Latest
@@ -20,6 +22,7 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $webDir = Join-Path $repoRoot "web\RTK"
+$slnFile = Join-Path $repoRoot "server\YiAbpServer\Yi.Abp.Net8\Yi.Abp.sln"
 $webProj = Join-Path $repoRoot "server\YiAbpServer\Yi.Abp.Net8\src\Yi.Abp.Web\Yi.Abp.Web.csproj"
 $nssmSrc = Join-Path $repoRoot "nssm\nssm.exe"
 
@@ -36,6 +39,7 @@ Write-Host "构建配置   : $Configuration"
 Write-Host "目标运行时 : $Runtime"
 Write-Host "独立部署   : $($SelfContained.IsPresent)"
 Write-Host "跳过前端   : $($SkipFrontend.IsPresent)"
+Write-Host "跳过门禁   : $($SkipChecks.IsPresent)"
 Write-Host "输出目录   : $resolvedOutputDir"
 Write-Host ""
 
@@ -50,6 +54,10 @@ if (-not $SkipFrontend.IsPresent) {
     }
 }
 
+if (-not (Test-Path -LiteralPath $slnFile)) {
+    throw "未找到后端解决方案文件：$slnFile"
+}
+
 if (-not (Test-Path -LiteralPath $webProj)) {
     throw "未找到后端项目文件：$webProj"
 }
@@ -58,11 +66,22 @@ if (-not (Test-Path -LiteralPath $nssmSrc)) {
     throw "未找到 NSSM 可执行文件：$nssmSrc"
 }
 
-# 2. 构建前端并同步至 wwwroot
+# 2. 前端类型检查门禁与构建并同步至 wwwroot
 if (-not $SkipFrontend.IsPresent) {
-    Write-Host "[1/5] 正在构建前端并同步至 Yi.Abp.Web\wwwroot ..." -ForegroundColor Yellow
     Push-Location $webDir
     try {
+        if (-not $SkipChecks.IsPresent) {
+            Write-Host "[1/7] 正在执行前端类型检查门禁（pnpm typecheck）..." -ForegroundColor Yellow
+            & pnpm typecheck
+            if ($LASTEXITCODE -ne 0) {
+                throw "前端类型检查失败（pnpm typecheck 退出码：$LASTEXITCODE），已中止打包。"
+            }
+        }
+        else {
+            Write-Host "[1/7] 已跳过前端类型检查门禁（-SkipChecks）。" -ForegroundColor DarkYellow
+        }
+
+        Write-Host "[2/7] 正在构建前端并同步至 Yi.Abp.Web\wwwroot ..." -ForegroundColor Yellow
         & pnpm build:wwwroot
         if ($LASTEXITCODE -ne 0) {
             throw "前端构建失败（pnpm build:wwwroot 退出码：$LASTEXITCODE）。"
@@ -73,11 +92,24 @@ if (-not $SkipFrontend.IsPresent) {
     }
 }
 else {
-    Write-Host "[1/5] 已跳过前端构建（-SkipFrontend）。" -ForegroundColor DarkYellow
+    Write-Host "[1/7] 已跳过前端类型检查（-SkipFrontend）。" -ForegroundColor DarkYellow
+    Write-Host "[2/7] 已跳过前端构建（-SkipFrontend）。" -ForegroundColor DarkYellow
 }
 
-# 3. 执行 dotnet publish
-Write-Host "[2/5] 正在发布 .NET 8 后端至 $resolvedOutputDir ..." -ForegroundColor Yellow
+# 3. 后端全量单元测试门禁
+if (-not $SkipChecks.IsPresent) {
+    Write-Host "[3/7] 正在执行后端单元测试门禁（dotnet test -c $Configuration）..." -ForegroundColor Yellow
+    & dotnet test $slnFile -c $Configuration
+    if ($LASTEXITCODE -ne 0) {
+        throw "后端单元测试失败（dotnet test 退出码：$LASTEXITCODE），已中止打包。"
+    }
+}
+else {
+    Write-Host "[3/7] 已跳过后端单元测试门禁（-SkipChecks）。" -ForegroundColor DarkYellow
+}
+
+# 4. 执行 dotnet publish
+Write-Host "[4/7] 正在发布 .NET 8 后端至 $resolvedOutputDir ..." -ForegroundColor Yellow
 if (Test-Path -LiteralPath $resolvedOutputDir) {
     Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
 }
@@ -98,8 +130,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish 失败（退出码：$LASTEXITCODE）。"
 }
 
-# 4. 复制 tools\nssm.exe 与部署运维脚本
-Write-Host "[3/5] 正在复制 tools\nssm.exe 与服务部署脚本 ..." -ForegroundColor Yellow
+# 5. 复制 tools\nssm.exe 与部署运维脚本
+Write-Host "[5/7] 正在复制 tools\nssm.exe 与服务部署脚本 ..." -ForegroundColor Yellow
 $toolsDir = Join-Path $resolvedOutputDir "tools"
 New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
 Copy-Item -LiteralPath $nssmSrc -Destination (Join-Path $toolsDir "nssm.exe") -Force
@@ -117,10 +149,15 @@ foreach ($scriptName in $scriptsToCopy) {
     Copy-Item -LiteralPath $srcPath -Destination (Join-Path $resolvedOutputDir $scriptName) -Force
 }
 
-# 5. 清理意外带入的运行期数据与日志目录
-Write-Host "[4/5] 正在清理发布目录中意外带入的运行期临时文件 ..." -ForegroundColor Yellow
+# 6. 清理意外带入的运行期数据、密钥环与日志目录
+Write-Host "[6/7] 正在清理发布目录中意外带入的运行期临时文件与密钥环 ..." -ForegroundColor Yellow
 $dataDir = Join-Path $resolvedOutputDir "data"
 if (Test-Path -LiteralPath $dataDir) {
+    $keysDir = Join-Path $dataDir "keys"
+    if (Test-Path -LiteralPath $keysDir) {
+        Remove-Item -LiteralPath $keysDir -Recurse -Force
+    }
+
     Get-ChildItem -LiteralPath $dataDir -Filter "*.db*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
@@ -131,8 +168,8 @@ foreach ($runtimeDirName in @("logs", "backups", "packages", "iotHublogs")) {
     }
 }
 
-# 6. 校验关键发布产物清单
-Write-Host "[5/5] 正在校验发布目录关键产物清单 ..." -ForegroundColor Yellow
+# 7. 校验关键发布产物清单
+Write-Host "[7/7] 正在校验发布目录关键产物清单 ..." -ForegroundColor Yellow
 $requiredFiles = @(
     "Yi.Abp.Web.exe",
     "appsettings.json",
@@ -160,11 +197,16 @@ if ($missingFiles.Count -gt 0) {
     throw "发布产物校验失败，缺失关键文件：$($missingFiles -join ', ')"
 }
 
-# 确认不包含任何残留 SQLite 数据库文件
+# 确认不包含任何残留 SQLite 数据库文件或运行期 DataProtection 密钥环
 $leakedDbFiles = @(Get-ChildItem -LiteralPath $resolvedOutputDir -Recurse -File -Filter "*.db*" -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -like "*\data\*" })
 if ($leakedDbFiles.Count -gt 0) {
     throw "发布目录 data\ 下存在残留数据库文件：$($leakedDbFiles.FullName -join ', ')"
+}
+
+$leakedKeysDir = Join-Path $resolvedOutputDir "data\keys"
+if (Test-Path -LiteralPath $leakedKeysDir) {
+    throw "发布目录 data\keys\ 存在残留运行期密钥环，已中止打包：$leakedKeysDir"
 }
 
 $allFiles = @(Get-ChildItem -LiteralPath $resolvedOutputDir -Recurse -File)

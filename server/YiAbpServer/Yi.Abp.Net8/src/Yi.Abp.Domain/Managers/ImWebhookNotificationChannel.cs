@@ -22,13 +22,15 @@ namespace Yi.Abp.Domain.Managers
         };
 
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly INotificationSecretProtector _secretProtector;
         private readonly ILogger<ImWebhookNotificationChannel> _logger;
         private readonly Func<DateTimeOffset> _utcClock;
 
         public ImWebhookNotificationChannel(
             IHttpClientFactory httpClientFactory,
+            INotificationSecretProtector secretProtector,
             ILogger<ImWebhookNotificationChannel> logger)
-            : this(httpClientFactory, logger, utcClock: null)
+            : this(httpClientFactory, secretProtector, logger, utcClock: null)
         {
         }
 
@@ -36,8 +38,18 @@ namespace Yi.Abp.Domain.Managers
             IHttpClientFactory httpClientFactory,
             ILogger<ImWebhookNotificationChannel> logger,
             Func<DateTimeOffset>? utcClock = null)
+            : this(httpClientFactory, PassThroughNotificationSecretProtector.Instance, logger, utcClock)
+        {
+        }
+
+        internal ImWebhookNotificationChannel(
+            IHttpClientFactory httpClientFactory,
+            INotificationSecretProtector secretProtector,
+            ILogger<ImWebhookNotificationChannel> logger,
+            Func<DateTimeOffset>? utcClock = null)
         {
             _httpClientFactory = httpClientFactory;
+            _secretProtector = secretProtector;
             _logger = logger;
             _utcClock = utcClock ?? (() => DateTimeOffset.UtcNow);
         }
@@ -54,11 +66,18 @@ namespace Yi.Abp.Domain.Managers
         {
             var sw = Stopwatch.StartNew();
             string? secret = null;
+            string? rawStoredSecret = null;
             string? targetUrl = null;
 
             try
             {
                 var config = NotificationConfigSanitizer.ParseAndValidateImWebhookConfig(channel.ConfigJson);
+                rawStoredSecret = config.Secret;
+                if (!string.IsNullOrEmpty(config.Secret))
+                {
+                    config.Secret = _secretProtector.Unprotect(config.Secret);
+                }
+
                 secret = config.Secret;
 
                 var nowUtc = _utcClock();
@@ -101,8 +120,12 @@ namespace Yi.Abp.Domain.Managers
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    var rawSnippet = boundedBody.IsTruncated ? $"{responseBody} [响应体已截断]" : responseBody;
-                    var snippet = TruncateAndRedact(rawSnippet, secret, targetUrl);
+                    var snippet = TruncateAndRedact(responseBody, secret, rawStoredSecret, targetUrl);
+                    if (boundedBody.IsTruncated)
+                    {
+                        snippet = $"{snippet} [响应体已截断]";
+                    }
+
                     return new NotificationSendResult
                     {
                         IsSuccess = false,
@@ -148,6 +171,7 @@ namespace Yi.Abp.Domain.Managers
                 var safeError = NotificationConfigSanitizer.RedactErrorMessage(
                     $"{channel.ChannelType} Webhook 发送异常：{ex.Message}",
                     secret,
+                    rawStoredSecret,
                     targetUrl);
                 _logger.LogWarning("IM Webhook 渠道 {ChannelName}({ChannelType}) 发送失败：{Error}",
                     channel.Name, channel.ChannelType, safeError);

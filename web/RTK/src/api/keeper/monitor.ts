@@ -113,6 +113,12 @@ export interface ServiceLogRead {
   lastModifiedTime?: string | null;
 }
 
+export interface SecurityStatus {
+  isUsingDefaultAdminPassword: boolean;
+  checkedUserName: string;
+  message?: string | null;
+}
+
 /** 获取运行监控总览与全部服务快照 */
 export const getMonitorOverview = () => {
   return http.request<{ data: MonitorOverview }>(
@@ -174,5 +180,13 @@ export const runRetentionCleanup = () => {
   return http.request<{ data: RetentionCleanupRun }>(
     "post",
     "/service-monitor/run-retention-cleanup"
+  );
+};
+
+/** 检查管理员账号是否仍使用默认初始密码 */
+export const getSecurityStatus = () => {
+  return http.request<{ data: SecurityStatus }>(
+    "get",
+    "/service-monitor/security-status"
   );
 };

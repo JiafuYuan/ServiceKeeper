@@ -2,12 +2,14 @@
 
 interface FormItemProps {
   id?: string;
+  file?: any;
   /** 文件名称 */
   fileName: string;
   fileType: string;
-  fileSize: string;
+  fileSize: string | number;
   fileExtension: string;
   fileGuidName: string;
+  version?: string;
   tag: string;
   remark: string;
   isActive: boolean;
