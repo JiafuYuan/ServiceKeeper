@@ -22,6 +22,10 @@ import {
   getUpgradeLogDetail,
   getUpgradeLogProgress,
   isTerminalUpgradeStatus,
+  getUpgradeStageDefinitions,
+  getSkippedStagesLabel,
+  resolveUpgradeActiveStepIndex,
+  resolveUpgradeStepStatus,
   type ServiceUpgradeLogItem,
   type ServiceUpgradeLogDetail,
   type UpgradeProgressInfo,
@@ -66,29 +70,40 @@ const rollbackTarget = ref<BackupRollbackServiceTarget | null>(null);
 const configDrawerVisible = ref(false);
 const configTarget = ref<ConfigDrawerServiceTarget | null>(null);
 
-const stageTitles = [
-  "准备校验",
-  "停止服务",
-  "日期备份",
-  "目录部署",
-  "启动服务",
-  "健康观察"
-];
-
-const detailActiveStepIndex = computed(() => {
-  if (!activeProgress.value) return 0;
-  if (activeProgress.value.status === "Succeeded") return 6;
-  return Math.max(0, Math.min(5, activeProgress.value.currentStageIndex));
+const detailDeployMode = computed(() => {
+  if (activeProgress.value?.deployMode) {
+    return activeProgress.value.deployMode;
+  }
+  const svcId = activeDetail.value?.serviceId;
+  return (
+    services.value.find(s => s.id === svcId)?.deployMode ?? "WindowsService"
+  );
 });
 
-const detailStepStatus = computed<"process" | "finish" | "error" | "wait">(
-  () => {
-    const status = activeProgress.value?.status;
-    if (!status) return "process";
-    if (status === "Succeeded") return "finish";
-    if (status === "Failed" || status === "RolledBack") return "error";
-    return "process";
-  }
+const detailOperationType = computed<UpgradeOperationType>(
+  () =>
+    activeProgress.value?.operationType ??
+    activeDetail.value?.operationType ??
+    "Upgrade"
+);
+
+const detailStageDefinitions = computed(() =>
+  getUpgradeStageDefinitions(detailDeployMode.value, detailOperationType.value)
+);
+
+const detailSkippedStagesNotice = computed(() =>
+  getSkippedStagesLabel(detailDeployMode.value)
+);
+
+const detailActiveStepIndex = computed(() =>
+  resolveUpgradeActiveStepIndex(
+    activeProgress.value,
+    detailStageDefinitions.value
+  )
+);
+
+const detailStepStatus = computed<"process" | "finish" | "error" | "wait">(() =>
+  resolveUpgradeStepStatus(activeProgress.value?.status)
 );
 
 const queryForm = reactive({
@@ -626,12 +641,22 @@ onDeactivated(() => {
             class="border border-gray-200 dark:border-gray-700 rounded p-3 flex flex-col gap-2.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span class="font-medium">
-                执行阶段进度
-                <span v-if="detailPolling" class="text-blue-500 font-normal ml-1">
-                  （每 1 秒自动刷新，抵达终态自动停止）
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium">
+                  执行阶段进度
+                  <span v-if="detailPolling" class="text-blue-500 font-normal ml-1">
+                    （每 1 秒自动刷新，抵达终态自动停止）
+                  </span>
                 </span>
-              </span>
+                <el-tag
+                  v-if="detailSkippedStagesNotice"
+                  size="small"
+                  type="info"
+                  effect="plain"
+                >
+                  {{ detailSkippedStagesNotice }}
+                </el-tag>
+              </div>
               <el-tag
                 v-if="
                   activeProgress.status === 'HealthChecking' &&
@@ -652,9 +677,9 @@ onDeactivated(() => {
               simple
             >
               <el-step
-                v-for="title in stageTitles"
-                :key="title"
-                :title="title"
+                v-for="stage in detailStageDefinitions"
+                :key="stage.key"
+                :title="stage.title"
               />
             </el-steps>
           </div>

@@ -202,6 +202,8 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public string ServiceName { get; set; } = string.Empty;
 
+        public ServiceDeployModeEnum DeployMode { get; set; } = ServiceDeployModeEnum.WindowsService;
+
         public UpgradeOperationTypeEnum OperationType { get; set; }
 
         public UpgradeStatusEnum Status { get; set; }

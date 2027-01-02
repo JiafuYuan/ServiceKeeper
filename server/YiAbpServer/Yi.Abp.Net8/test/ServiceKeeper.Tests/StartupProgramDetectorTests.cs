@@ -125,6 +125,37 @@ public class StartupProgramDetectorTests : IDisposable
     }
 
     [Fact]
+    public void DetectInDirectory_BlocksNtfsJunctionOnAncestorDirectory()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var realTarget = Path.Combine(_tempRoot, "real-target");
+        var realSub = Path.Combine(realTarget, "sub");
+        Directory.CreateDirectory(realSub);
+        File.WriteAllText(Path.Combine(realSub, "SecretHost.exe"), "secret");
+
+        var juncParent = Path.Combine(_tempRoot, "junc-parent");
+        CreateJunction(juncParent, realTarget);
+
+        try
+        {
+            var viaJunctionSub = Path.Combine(juncParent, "sub");
+            var ex = Assert.Throws<UserFriendlyException>(() => _detector.DetectInDirectory(viaJunctionSub));
+            Assert.Contains("符号链接或目录联接", ex.Message);
+        }
+        finally
+        {
+            if (Directory.Exists(juncParent))
+            {
+                Directory.Delete(juncParent, recursive: false);
+            }
+        }
+    }
+
+    [Fact]
     public void DetectInDirectory_RespectsMaxDepth2_AndMaxFileLimit2000()
     {
         var depthDir = Path.Combine(_tempRoot, "depth");

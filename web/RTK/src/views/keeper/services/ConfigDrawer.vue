@@ -159,10 +159,14 @@ async function loadEntries(subPath = "") {
   }
 }
 
-async function openFile(relativePath: string, isSwitchingBackup = false) {
+async function openFile(
+  relativePath: string,
+  isSwitchingBackup = false,
+  forceDiscardDirty = false
+) {
   if (!props.service) return;
 
-  if (isDirty.value) {
+  if (isDirty.value && !forceDiscardDirty) {
     try {
       await ElMessageBox.confirm(
         "当前文件存在未保存修改，切换文件将丢弃未保存内容，是否继续？",
@@ -298,15 +302,17 @@ async function promptRestartAfterChange(
 }
 
 async function handleBackupRestored(result: RestoreConfigBackupResult) {
-  validationError.value = "";
   const bakNote = result.newBackupRelativePath
     ? `，还原前已自动备份当前现网至 ${result.newBackupRelativePath}`
     : "";
-  validationSuccess.value = `已从 ${result.restoredFromBackup} 还原 ${result.targetRelativePath}${bakNote}`;
 
+  // 磁盘文件已还原，先同步清理脏标记并强制重载磁盘最新内容，避免误弹“未保存提醒”弹窗
+  originalContent.value = editorContent.value;
   await loadEntries(currentSubPath.value);
-  await openFile(result.targetRelativePath, true);
+  await openFile(result.targetRelativePath, true, true);
   selectedBackupPath.value = "";
+  validationError.value = "";
+  validationSuccess.value = `已从 ${result.restoredFromBackup} 还原 ${result.targetRelativePath}${bakNote}`;
 
   await promptRestartAfterChange(
     `已从历史备份还原配置${bakNote}`,

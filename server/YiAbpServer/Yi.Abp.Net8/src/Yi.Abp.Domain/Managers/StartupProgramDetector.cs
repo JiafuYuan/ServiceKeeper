@@ -72,6 +72,8 @@ namespace Yi.Abp.Domain.Managers
 
             var fullWorkDir = NssmExecutor.ValidateWorkDirectory(trimmed);
 
+            FileSystemCleanupHelper.EnsureNoReparsePointOnTargetOrAncestors(fullWorkDir);
+
             if (!Directory.Exists(fullWorkDir))
             {
                 return new StartupProgramDetectionResult
@@ -82,11 +84,6 @@ namespace Yi.Abp.Domain.Managers
                     ScannedFileCount = 0,
                     Candidates = new List<StartupProgramCandidate>()
                 };
-            }
-
-            if (FileSystemCleanupHelper.IsReparsePoint(fullWorkDir))
-            {
-                throw new UserFriendlyException("安全拦截：目标工作目录为符号链接或目录联接，已拒绝扫描。");
             }
 
             var collectedPaths = new List<string>();

@@ -623,6 +623,7 @@ namespace Yi.Abp.Application.Services
                 UpgradeLogId = entity.Id,
                 ServiceId = entity.ServiceId,
                 ServiceName = entity.ServiceName,
+                DeployMode = service?.DeployMode ?? ServiceDeployModeEnum.WindowsService,
                 OperationType = entity.OperationType,
                 Status = entity.Status,
                 IsTerminal = isTerminal,
@@ -703,10 +704,11 @@ namespace Yi.Abp.Application.Services
                 }
 
                 if (string.Equals(segments[0], "uploads", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(segments[0], "staging", StringComparison.OrdinalIgnoreCase))
+                    string.Equals(segments[0], "staging", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(segments[0], "bootstrap", StringComparison.OrdinalIgnoreCase))
                 {
                     throw new UserFriendlyException(
-                        "安全拦截：不允许通过 PackageRelativePath 访问受控内部目录（uploads / staging），请使用上传接口返回的 PackageToken。");
+                        "安全拦截：不允许通过 PackageRelativePath 访问受控内部目录（uploads / staging / bootstrap），请使用上传接口返回的 PackageToken。");
                 }
 
                 if (!Directory.Exists(packagesRoot))

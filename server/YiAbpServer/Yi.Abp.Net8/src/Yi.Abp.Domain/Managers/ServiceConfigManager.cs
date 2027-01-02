@@ -1275,7 +1275,6 @@ namespace Yi.Abp.Domain.Managers
                 }
             }
 
-            var prefix = baseName + ".";
             var parentRel = GetParentRelativePath(normalizedRelativePath);
             var backups = new List<ConfigBackupInfo>();
 
@@ -1283,7 +1282,7 @@ namespace Yi.Abp.Domain.Managers
             {
                 foreach (var file in new DirectoryInfo(parentDir).EnumerateFiles("*.bak"))
                 {
-                    if (!file.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    if (!IsValidBackupForTarget(baseName, file.Name))
                     {
                         continue;
                     }

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Volo.Abp;
 using Volo.Abp.Uow;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Shared.Enums;
@@ -46,7 +47,10 @@ namespace Yi.Abp.Domain.Managers
         private readonly ILogger<UpgradeBackgroundRunner> _logger;
         private readonly ConcurrentDictionary<Guid, Task> _activeTasks = new();
         private readonly CancellationTokenSource _shutdownCts = new();
+        private int _stopping;
         private int _disposed;
+
+        internal int ActiveTaskCount => _activeTasks.Count;
 
         public UpgradeBackgroundRunner(
             IServiceScopeFactory scopeFactory,
@@ -65,6 +69,8 @@ namespace Yi.Abp.Domain.Managers
 
         public async Task StopAsync(CancellationToken cancellationToken)
         {
+            Interlocked.Exchange(ref _stopping, 1);
+
             var running = _activeTasks.Values.ToArray();
             if (running.Length == 0)
             {
@@ -103,17 +109,21 @@ namespace Yi.Abp.Domain.Managers
             ArgumentNullException.ThrowIfNull(item.Request);
             ArgumentNullException.ThrowIfNull(item.Request.Service);
 
+            EnsureAcceptingWork("升级");
+
             var serviceId = item.Request.Service.Id;
             var taskId = item.UpgradeLogId;
+            var registeredGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var task = Task.Run(async () =>
             {
-                var timeout = ComputeExecutionTimeout(item.Request.Service);
-                using var executionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
-                executionCts.CancelAfter(timeout);
-
+                CancellationTokenSource? executionCts = null;
                 try
                 {
+                    var timeout = ComputeExecutionTimeout(item.Request.Service);
+                    executionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+                    executionCts.CancelAfter(timeout);
+
                     using var scope = _scopeFactory.CreateScope();
                     var upgradeManager = scope.ServiceProvider.GetRequiredService<IServiceUpgradeManager>();
 
@@ -129,7 +139,7 @@ namespace Yi.Abp.Domain.Managers
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(
+                    TryLogError(
                         ex,
                         "后台异步升级任务执行异常：ServiceId={ServiceId}, UpgradeLogId={UpgradeLogId}",
                         serviceId,
@@ -139,12 +149,35 @@ namespace Yi.Abp.Domain.Managers
                 }
                 finally
                 {
-                    _lockRegistry.Release(serviceId);
+                    try
+                    {
+                        executionCts?.Dispose();
+                    }
+                    catch
+                    {
+                    }
+
+                    try
+                    {
+                        _lockRegistry.Release(serviceId);
+                    }
+                    catch
+                    {
+                    }
+
+                    await registeredGate.Task.ConfigureAwait(false);
                     _activeTasks.TryRemove(taskId, out _);
                 }
             });
 
-            _activeTasks[taskId] = task;
+            try
+            {
+                _activeTasks[taskId] = task;
+            }
+            finally
+            {
+                registeredGate.TrySetResult();
+            }
         }
 
         public void EnqueueRollback(AsyncRollbackWorkItem item)
@@ -153,17 +186,21 @@ namespace Yi.Abp.Domain.Managers
             ArgumentNullException.ThrowIfNull(item.Request);
             ArgumentNullException.ThrowIfNull(item.Request.Service);
 
+            EnsureAcceptingWork("回滚");
+
             var serviceId = item.Request.Service.Id;
             var taskId = item.UpgradeLogId;
+            var registeredGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var task = Task.Run(async () =>
             {
-                var timeout = ComputeExecutionTimeout(item.Request.Service);
-                using var executionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
-                executionCts.CancelAfter(timeout);
-
+                CancellationTokenSource? executionCts = null;
                 try
                 {
+                    var timeout = ComputeExecutionTimeout(item.Request.Service);
+                    executionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+                    executionCts.CancelAfter(timeout);
+
                     using var scope = _scopeFactory.CreateScope();
                     var upgradeManager = scope.ServiceProvider.GetRequiredService<IServiceUpgradeManager>();
 
@@ -174,7 +211,7 @@ namespace Yi.Abp.Domain.Managers
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(
+                    TryLogError(
                         ex,
                         "后台异步回滚任务执行异常：ServiceId={ServiceId}, UpgradeLogId={UpgradeLogId}",
                         serviceId,
@@ -184,12 +221,35 @@ namespace Yi.Abp.Domain.Managers
                 }
                 finally
                 {
-                    _lockRegistry.Release(serviceId);
+                    try
+                    {
+                        executionCts?.Dispose();
+                    }
+                    catch
+                    {
+                    }
+
+                    try
+                    {
+                        _lockRegistry.Release(serviceId);
+                    }
+                    catch
+                    {
+                    }
+
+                    await registeredGate.Task.ConfigureAwait(false);
                     _activeTasks.TryRemove(taskId, out _);
                 }
             });
 
-            _activeTasks[taskId] = task;
+            try
+            {
+                _activeTasks[taskId] = task;
+            }
+            finally
+            {
+                registeredGate.TrySetResult();
+            }
         }
 
         public async Task WaitForAllAsync(CancellationToken cancellationToken = default)
@@ -208,6 +268,7 @@ namespace Yi.Abp.Domain.Managers
 
         public void Dispose()
         {
+            Interlocked.Exchange(ref _stopping, 1);
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
                 try
@@ -219,6 +280,28 @@ namespace Yi.Abp.Domain.Managers
                 }
 
                 _shutdownCts.Dispose();
+            }
+        }
+
+        private void EnsureAcceptingWork(string operationLabel)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                Volatile.Read(ref _stopping) != 0 ||
+                _shutdownCts.IsCancellationRequested)
+            {
+                throw new UserFriendlyException(
+                    $"服务正在停机，无法启动新的{operationLabel}任务，请稍后重试。");
+            }
+        }
+
+        private void TryLogError(Exception ex, string message, params object[] args)
+        {
+            try
+            {
+                _logger.LogError(ex, message, args);
+            }
+            catch
+            {
             }
         }
 
@@ -273,7 +356,7 @@ namespace Yi.Abp.Domain.Managers
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "后台任务兜底标记升级日志失败状态异常：UpgradeLogId={UpgradeLogId}", logId);
+                TryLogError(ex, "后台任务兜底标记升级日志失败状态异常：UpgradeLogId={UpgradeLogId}", logId);
             }
         }
 

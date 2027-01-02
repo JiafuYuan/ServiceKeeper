@@ -149,4 +149,42 @@ public class ConfigDiffAndRestoreTests : IDisposable
         Assert.Equal("{\"valid\":true}", await File.ReadAllTextAsync(livePath));
         Assert.Equal(bakCountBefore, Directory.GetFiles(_workDir, "appsettings.json.*.bak").Length);
     }
+
+    [Fact]
+    public async Task ReadFileAsync_FindRelatedBackups_ReturnsOnlyValidTimestampedBackups()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "appsettings.json"), "{\"v\":1}");
+
+        // 合法时间戳格式 .bak
+        var valid1 = "appsettings.json.20260101_120000.bak";
+        var valid2 = "appsettings.json.20260101_120001_500.bak";
+        var valid3 = "appsettings.json.20260101_120001_500_2.bak";
+        await File.WriteAllTextAsync(Path.Combine(_workDir, valid1), "{\"v\":0}");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, valid2), "{\"v\":0}");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, valid3), "{\"v\":0}");
+
+        // 非合法时间戳格式或其他文件的 .bak（必须被过滤，与 RestoreBackupAsync 口径完全一致）
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "appsettings.json.manual.bak"), "{\"v\":0}");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "appsettings.json.evil.bak"), "{\"v\":0}");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "appsettings.json.bak"), "{\"v\":0}");
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "other.json.20260101_120000.bak"), "{\"v\":0}");
+
+        var detail = await _manager.ReadFileAsync(_workDir, null, "appsettings.json");
+        var returnedNames = detail.Backups.Select(b => b.FileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        Assert.Equal(3, returnedNames.Count);
+        Assert.Contains(valid1, returnedNames);
+        Assert.Contains(valid2, returnedNames);
+        Assert.Contains(valid3, returnedNames);
+        Assert.DoesNotContain("appsettings.json.manual.bak", returnedNames);
+        Assert.DoesNotContain("appsettings.json.evil.bak", returnedNames);
+        Assert.DoesNotContain("appsettings.json.bak", returnedNames);
+        Assert.DoesNotContain("other.json.20260101_120000.bak", returnedNames);
+
+        // 预览合法 .bak 文件自身时，关联同族历史备份列表也严格只包含合法时间戳 .bak
+        var bakPreview = await _manager.ReadFileAsync(_workDir, null, valid1);
+        var previewNames = bakPreview.Backups.Select(b => b.FileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(3, previewNames.Count);
+        Assert.DoesNotContain("appsettings.json.manual.bak", previewNames);
+    }
 }

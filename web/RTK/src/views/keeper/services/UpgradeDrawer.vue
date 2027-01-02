@@ -11,6 +11,10 @@ import {
   uploadUpgradePackage,
   executeServiceUpgradeAsync,
   getUpgradeLogProgress,
+  getUpgradeStageDefinitions,
+  getSkippedStagesLabel,
+  resolveUpgradeActiveStepIndex,
+  resolveUpgradeStepStatus,
   type UploadedPackageInfo,
   type UpgradeProgressInfo,
   type UpgradeStatus
@@ -76,29 +80,30 @@ const executing = computed(
     (progressInfo.value !== null && !progressInfo.value.isTerminal)
 );
 
-const stageDefinitions = computed(() => [
-  { key: "Pending", title: "准备校验" },
-  { key: "Stopping", title: isWebDirectory.value ? "停服(跳过)" : "停止服务" },
-  { key: "BackingUp", title: "日期备份" },
-  { key: "Deploying", title: "目录部署" },
-  { key: "Starting", title: isWebDirectory.value ? "启动(跳过)" : "启动服务" },
-  { key: "HealthChecking", title: isWebDirectory.value ? "健康检查(跳过)" : "健康观察" }
-]);
+const effectiveDeployMode = computed(
+  () =>
+    progressInfo.value?.deployMode ??
+    props.service?.deployMode ??
+    "WindowsService"
+);
 
-const activeStepIndex = computed(() => {
-  if (!progressInfo.value) return 0;
-  if (progressInfo.value.status === "Succeeded") return 6;
-  return Math.max(0, Math.min(5, progressInfo.value.currentStageIndex));
-});
+const stageDefinitions = computed(() =>
+  getUpgradeStageDefinitions(
+    effectiveDeployMode.value,
+    progressInfo.value?.operationType ?? "Upgrade"
+  )
+);
+
+const skippedStagesNotice = computed(() =>
+  getSkippedStagesLabel(effectiveDeployMode.value)
+);
+
+const activeStepIndex = computed(() =>
+  resolveUpgradeActiveStepIndex(progressInfo.value, stageDefinitions.value)
+);
 
 const processStepStatus = computed<"process" | "finish" | "error" | "wait">(
-  () => {
-    const status = progressInfo.value?.status;
-    if (!status) return "process";
-    if (status === "Succeeded") return "finish";
-    if (status === "Failed" || status === "RolledBack") return "error";
-    return "process";
-  }
+  () => resolveUpgradeStepStatus(progressInfo.value?.status)
 );
 
 const firstNewConfigFile = computed(() => {
@@ -329,11 +334,12 @@ async function handleExecuteUpgrade() {
       upgradeLogId: accepted.upgradeLogId,
       serviceId: accepted.serviceId,
       serviceName: accepted.serviceName,
+      deployMode: props.service.deployMode ?? "WindowsService",
       operationType: accepted.operationType,
       status: accepted.status,
       isTerminal: false,
       currentStageIndex: 0,
-      totalStages: 6,
+      totalStages: stageDefinitions.value.length,
       healthCheckSeconds: isWebDirectory.value
         ? 0
         : (props.service.healthCheckSeconds ?? 15),
@@ -617,7 +623,17 @@ onDeactivated(() => {
         class="border border-gray-200 dark:border-gray-700 rounded p-3 flex flex-col gap-3"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="text-sm font-medium">3. 实时执行进度与结果</div>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="text-sm font-medium">3. 实时执行进度与结果</div>
+            <el-tag
+              v-if="skippedStagesNotice"
+              size="small"
+              type="info"
+              effect="plain"
+            >
+              {{ skippedStagesNotice }}
+            </el-tag>
+          </div>
           <div class="flex flex-wrap items-center gap-2">
             <el-tag
               :type="statusTagMap[progressInfo.status]?.type ?? 'info'"

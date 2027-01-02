@@ -285,6 +285,29 @@ public class BootstrapServiceCreationTests : IDisposable
         Assert.True(File.Exists(Path.Combine(webDir, "index.html")));
     }
 
+    [Theory]
+    [InlineData(@"\\server\share\app")]
+    [InlineData(@"\\server\share\sub\app")]
+    [InlineData(@"\\server\share\")]
+    [InlineData(@"C:\Services\MyApp")]
+    public void ValidateBootstrapWorkDirectorySafety_AllowsValidUncAndDriveSubdirectories(string validWorkDir)
+    {
+        var ex = Record.Exception(() => _appService.ValidateBootstrapWorkDirectorySafety(validWorkDir));
+        Assert.Null(ex);
+    }
+
+    [Theory]
+    [InlineData(@"\\server\share\..\escape")]
+    [InlineData(@"\\server\share\CON")]
+    [InlineData(@"\\server\share\sub\NUL")]
+    [InlineData(@"\\server\share\app:stream")]
+    [InlineData(@"\\?\C:\Services\App")]
+    public void ValidateBootstrapWorkDirectorySafety_RejectsUnsafeUncPaths(string unsafeWorkDir)
+    {
+        Assert.Throws<UserFriendlyException>(() =>
+            _appService.ValidateBootstrapWorkDirectorySafety(unsafeWorkDir));
+    }
+
     private static byte[] BuildZipBytes(params (string Name, string Content)[] files)
     {
         using var ms = new MemoryStream();

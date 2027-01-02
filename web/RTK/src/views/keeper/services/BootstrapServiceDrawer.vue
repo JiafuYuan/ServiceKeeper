@@ -361,10 +361,10 @@ async function handleSubmit() {
       preservePatterns: [...formData.preservePatterns]
     };
     const res = await createServiceFromPackage(payload);
-    message(
-      `已解压部署并创建托管服务「${res.data.displayName}」（尚未注册 Windows 服务，可在列表点击安装）`,
-      { type: "success" }
-    );
+    const successText = isWebDirectory.value
+      ? `已解压部署 Web 站点目录并完成建档「${res.data.displayName}」（Web / 目录发布模式，无需安装 Windows 服务）`
+      : `已解压部署并创建托管服务「${res.data.displayName}」（尚未注册 Windows 服务，可在列表点击安装）`;
+    message(successText, { type: "success" });
     emit("created", res.data);
     drawerVisible.value = false;
   } catch (err: any) {

@@ -271,6 +271,7 @@ public class AsyncUpgradeProgressTests : IDisposable
 
         var progress = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
         Assert.True(progress.IsTerminal);
+        Assert.Equal(ServiceDeployModeEnum.WindowsService, progress.DeployMode);
         Assert.Equal(UpgradeStatusEnum.Succeeded, progress.Status);
         Assert.Equal(5, progress.CurrentStageIndex);
         Assert.Equal(6, progress.TotalStages);
@@ -487,9 +488,206 @@ public class AsyncUpgradeProgressTests : IDisposable
         await runner.WaitForAllAsync();
         var progress = await appService.GetLogProgressAsync(accepted.UpgradeLogId);
         Assert.True(progress.IsTerminal);
+        Assert.Equal(ServiceDeployModeEnum.WebDirectory, progress.DeployMode);
         Assert.Equal(UpgradeStatusEnum.Succeeded, progress.Status);
         Assert.Equal(0, progress.HealthCheckSeconds);
         Assert.Equal("v2", await File.ReadAllTextAsync(Path.Combine(_workDir, "index.html")));
+    }
+
+    [Fact]
+    public async Task EnqueueWhenStoppingOrDisposed_RejectsWithUserFriendlyException_AndReleasesMutexLock()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
+        var service = await SeedServiceAsync("ShutdownRejectSvc", healthCheckSeconds: 0);
+        await WriteZipFileAsync(Path.Combine(_packagesRoot, "shutdown.zip"), ("App.exe", "v2"));
+
+        // 先执行一次正常同步升级以生成可用历史备份，供回滚停机拒绝场景复用
+        var (appService, runner, lockRegistry, _) = BuildHarness();
+        await appService.ExecuteAsync(service.Id, new ExecuteUpgradeInput
+        {
+            PackageRelativePath = "shutdown.zip",
+            TargetVersion = "v2.0.0"
+        });
+        var backup = Assert.Single(await appService.GetBackupsAsync(service.Id));
+
+        // 1. StopAsync 停机期间入队升级应立即抛出 UserFriendlyException 且不泄漏互斥锁
+        await runner.StopAsync(CancellationToken.None);
+
+        var upgradeEx = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            appService.ExecuteAsyncAsync(service.Id, new ExecuteUpgradeInput
+            {
+                PackageRelativePath = "shutdown.zip",
+                TargetVersion = "v2.1.0"
+            }));
+        Assert.Contains("停机", upgradeEx.Message);
+        Assert.False(lockRegistry.IsLocked(service.Id));
+        Assert.Equal(0, runner.ActiveTaskCount);
+
+        // 调用方释放后立即可再次获锁
+        Assert.True(lockRegistry.TryAcquire(service.Id));
+        lockRegistry.Release(service.Id);
+
+        // 2. Dispose 后入队回滚同样立即抛出 UserFriendlyException 且不泄漏互斥锁
+        runner.Dispose();
+
+        var rollbackEx = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            appService.RollbackAsyncAsync(service.Id, new ExecuteRollbackInput
+            {
+                BackupId = backup.BackupId
+            }));
+        Assert.Contains("停机", rollbackEx.Message);
+        Assert.False(lockRegistry.IsLocked(service.Id));
+        Assert.Equal(0, runner.ActiveTaskCount);
+        Assert.True(lockRegistry.TryAcquire(service.Id));
+        lockRegistry.Release(service.Id);
+    }
+
+    [Fact]
+    public async Task UpgradeBackgroundRunner_FastAndFaultingTasks_DrainActiveTasks_ReleaseLocks_AndAvoidUnobservedExceptions()
+    {
+        var unobserved = new List<Exception>();
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            lock (unobserved)
+            {
+                unobserved.Add(e.Exception);
+            }
+
+            e.SetObserved();
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            var lockRegistry = new ServiceUpgradeLockRegistry();
+            var fastManager = new InstantOrFaultingUpgradeManager();
+            var services = new ServiceCollection();
+            services.AddScoped<ScopedDbHolder>(_ => new ScopedDbHolder(CreateSqlSugarClient()));
+            services.AddScoped<IServiceUpgradeManager>(_ => fastManager);
+            services.AddScoped<ISqlSugarRepository<ServiceUpgradeLogEntity, Guid>>(sp =>
+                new SqlSugarRepository<ServiceUpgradeLogEntity, Guid>(
+                    new SimpleDbContextProvider(new SimpleDbContext(sp.GetRequiredService<ScopedDbHolder>().Client))));
+            using var sp = services.BuildServiceProvider();
+
+            using var runner = new UpgradeBackgroundRunner(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                lockRegistry,
+                NullLogger<UpgradeBackgroundRunner>.Instance);
+
+            var serviceIds = new List<Guid>();
+
+            // 1. 极速完成任务批量入队，验证 _activeTasks 写入/移除无竞态泄漏
+            for (var i = 0; i < 20; i++)
+            {
+                var svcId = Guid.NewGuid();
+                serviceIds.Add(svcId);
+                Assert.True(lockRegistry.TryAcquire(svcId));
+
+                var svc = new ManagedServiceEntity(svcId)
+                {
+                    ServiceName = $"FastSvc_{i}",
+                    StopTimeoutSeconds = 5,
+                    HealthCheckSeconds = 0
+                };
+                runner.EnqueueUpgrade(new AsyncUpgradeWorkItem
+                {
+                    UpgradeLogId = Guid.NewGuid(),
+                    Request = new UpgradeExecutionRequest
+                    {
+                        Service = svc,
+                        PackageZipPath = string.Empty
+                    }
+                });
+            }
+
+            await runner.WaitForAllAsync();
+            Assert.Equal(0, runner.ActiveTaskCount);
+            Assert.All(serviceIds, id => Assert.False(lockRegistry.IsLocked(id)));
+
+            // 2. 异常退出任务（升级 + 回滚），验证锁释放、日志兜底 Failed、ActiveTaskCount == 0 且零 UnobservedTaskException
+            fastManager.ShouldThrow = true;
+
+            var failUpgradeSvcId = Guid.NewGuid();
+            var failUpgradeLogId = Guid.NewGuid();
+            await _upgradeLogRepo.InsertAsync(new ServiceUpgradeLogEntity(failUpgradeLogId)
+            {
+                ServiceId = failUpgradeSvcId,
+                ServiceName = "FaultUpgradeSvc",
+                OperationType = UpgradeOperationTypeEnum.Upgrade,
+                Status = UpgradeStatusEnum.Pending,
+                StepsLogJson = "[]",
+                SkippedFilesJson = "[]",
+                StartedAt = DateTime.Now,
+                CreationTime = DateTime.Now
+            });
+            Assert.True(lockRegistry.TryAcquire(failUpgradeSvcId));
+            runner.EnqueueUpgrade(new AsyncUpgradeWorkItem
+            {
+                UpgradeLogId = failUpgradeLogId,
+                Request = new UpgradeExecutionRequest
+                {
+                    Service = new ManagedServiceEntity(failUpgradeSvcId)
+                    {
+                        ServiceName = "FaultUpgradeSvc",
+                        StopTimeoutSeconds = 5,
+                        HealthCheckSeconds = 0
+                    },
+                    PackageZipPath = string.Empty
+                }
+            });
+
+            var failRollbackSvcId = Guid.NewGuid();
+            var failRollbackLogId = Guid.NewGuid();
+            await _upgradeLogRepo.InsertAsync(new ServiceUpgradeLogEntity(failRollbackLogId)
+            {
+                ServiceId = failRollbackSvcId,
+                ServiceName = "FaultRollbackSvc",
+                OperationType = UpgradeOperationTypeEnum.Rollback,
+                Status = UpgradeStatusEnum.Pending,
+                StepsLogJson = "[]",
+                SkippedFilesJson = "[]",
+                StartedAt = DateTime.Now,
+                CreationTime = DateTime.Now
+            });
+            Assert.True(lockRegistry.TryAcquire(failRollbackSvcId));
+            runner.EnqueueRollback(new AsyncRollbackWorkItem
+            {
+                UpgradeLogId = failRollbackLogId,
+                Request = new RollbackExecutionRequest
+                {
+                    Service = new ManagedServiceEntity(failRollbackSvcId)
+                    {
+                        ServiceName = "FaultRollbackSvc",
+                        StopTimeoutSeconds = 5,
+                        HealthCheckSeconds = 0
+                    },
+                    BackupId = "2026-01-01_000000"
+                }
+            });
+
+            await runner.WaitForAllAsync();
+            Assert.Equal(0, runner.ActiveTaskCount);
+            Assert.False(lockRegistry.IsLocked(failUpgradeSvcId));
+            Assert.False(lockRegistry.IsLocked(failRollbackSvcId));
+
+            var upgradeLogAfter = await _upgradeLogRepo.GetFirstAsync(x => x.Id == failUpgradeLogId);
+            var rollbackLogAfter = await _upgradeLogRepo.GetFirstAsync(x => x.Id == failRollbackLogId);
+            Assert.Equal(UpgradeStatusEnum.Failed, upgradeLogAfter.Status);
+            Assert.Equal(UpgradeStatusEnum.Failed, rollbackLogAfter.Status);
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            lock (unobserved)
+            {
+                Assert.Empty(unobserved);
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
     }
 
     [Fact]
@@ -592,6 +790,61 @@ public class AsyncUpgradeProgressTests : IDisposable
     private sealed class StubInspector : IServiceProcessInspector
     {
         public ServiceProcessSnapshot Inspect(string serviceName) => new() { IsFound = false };
+    }
+
+    private sealed class InstantOrFaultingUpgradeManager : IServiceUpgradeManager
+    {
+        public bool ShouldThrow { get; set; }
+
+        public Task<ServiceUpgradeLogEntity> UpgradeAsync(
+            UpgradeExecutionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (ShouldThrow)
+            {
+                throw new InvalidOperationException("Simulated background upgrade crash");
+            }
+
+            return Task.FromResult(new ServiceUpgradeLogEntity(request.ExistingLogId ?? Guid.NewGuid())
+            {
+                ServiceId = request.Service.Id,
+                ServiceName = request.Service.ServiceName,
+                Status = UpgradeStatusEnum.Succeeded
+            });
+        }
+
+        public Task<ServiceUpgradeLogEntity> RollbackAsync(
+            RollbackExecutionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (ShouldThrow)
+            {
+                throw new ObjectDisposedException("Simulated background rollback disposed crash");
+            }
+
+            return Task.FromResult(new ServiceUpgradeLogEntity(request.ExistingLogId ?? Guid.NewGuid())
+            {
+                ServiceId = request.Service.Id,
+                ServiceName = request.Service.ServiceName,
+                Status = UpgradeStatusEnum.Succeeded
+            });
+        }
+
+        public Task<ServiceUpgradeLogEntity> RollbackAsync(
+            ManagedServiceEntity service,
+            string backupId,
+            bool restorePreservedFiles = false,
+            string? operatorName = null,
+            Guid? operatorId = null,
+            CancellationToken cancellationToken = default)
+            => RollbackAsync(new RollbackExecutionRequest
+            {
+                Service = service,
+                BackupId = backupId,
+                RestorePreservedFiles = restorePreservedFiles,
+                OperatorName = operatorName,
+                OperatorId = operatorId
+            }, cancellationToken);
     }
 
     private sealed class ScopedDbHolder : IDisposable

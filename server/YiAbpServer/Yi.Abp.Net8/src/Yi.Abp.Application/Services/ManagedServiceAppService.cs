@@ -1022,7 +1022,7 @@ namespace Yi.Abp.Application.Services
             }
         }
 
-        private void ValidateBootstrapWorkDirectorySafety(string rawWorkDir)
+        internal void ValidateBootstrapWorkDirectorySafety(string rawWorkDir)
         {
             StartupProgramDetector.RejectDeviceNamespacePrefix(rawWorkDir, "工作目录");
 
@@ -1041,7 +1041,7 @@ namespace Yi.Abp.Application.Services
                 throw new UserFriendlyException("安全拦截：工作目录不允许包含冒号(:)/ADS 备用数据流。");
             }
 
-            var remainder = rawWorkDir[root.Length..];
+            var remainder = rawWorkDir[root.Length..].TrimStart('\\', '/');
             if (!string.IsNullOrWhiteSpace(remainder))
             {
                 _ = _pathGuard.ValidateRelativeSegments(remainder);
@@ -1049,35 +1049,7 @@ namespace Yi.Abp.Application.Services
         }
 
         private static void EnsureNoReparsePointOnTargetOrAncestors(string fullWorkDir)
-        {
-            var root = Path.GetPathRoot(fullWorkDir);
-            if (string.IsNullOrEmpty(root))
-            {
-                return;
-            }
-
-            var relative = Path.GetRelativePath(root, fullWorkDir);
-            if (relative == ".")
-            {
-                return;
-            }
-
-            var current = root;
-            foreach (var segment in relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
-            {
-                current = Path.Combine(current, segment);
-                if (!Directory.Exists(current) && !File.Exists(current))
-                {
-                    break;
-                }
-
-                if (FileSystemCleanupHelper.IsReparsePoint(current))
-                {
-                    throw new UserFriendlyException(
-                        $"安全拦截：工作目录路径包含符号链接或目录联接（{current}），已拒绝操作。");
-                }
-            }
-        }
+            => FileSystemCleanupHelper.EnsureNoReparsePointOnTargetOrAncestors(fullWorkDir);
 
         private static string? FindFirstNonExistentAncestor(string fullWorkDir)
         {

@@ -8,6 +8,10 @@ import {
   getServiceBackups,
   rollbackServiceAsync,
   getUpgradeLogProgress,
+  getUpgradeStageDefinitions,
+  getSkippedStagesLabel,
+  resolveUpgradeActiveStepIndex,
+  resolveUpgradeStepStatus,
   type ServiceBackupItem,
   type UpgradeProgressInfo,
   type UpgradeStatus
@@ -36,10 +40,6 @@ const drawerVisible = computed({
   set: val => emit("update:visible", val)
 });
 
-const isWebDirectory = computed(
-  () => props.service?.deployMode === "WebDirectory"
-);
-
 const loading = ref(false);
 const loadError = ref("");
 const backups = ref<ServiceBackupItem[]>([]);
@@ -57,29 +57,30 @@ const isExecuting = computed(
     (progressInfo.value !== null && !progressInfo.value.isTerminal)
 );
 
-const stageDefinitions = computed(() => [
-  { key: "Pending", title: "校验备份" },
-  { key: "Stopping", title: isWebDirectory.value ? "停服(跳过)" : "停止服务" },
-  { key: "BackingUp", title: "准备还原" },
-  { key: "Deploying", title: "还原文件" },
-  { key: "Starting", title: isWebDirectory.value ? "启动(跳过)" : "启动服务" },
-  { key: "HealthChecking", title: isWebDirectory.value ? "健康检查(跳过)" : "健康观察" }
-]);
+const effectiveDeployMode = computed(
+  () =>
+    progressInfo.value?.deployMode ??
+    props.service?.deployMode ??
+    "WindowsService"
+);
 
-const activeStepIndex = computed(() => {
-  if (!progressInfo.value) return 0;
-  if (progressInfo.value.status === "Succeeded") return 6;
-  return Math.max(0, Math.min(5, progressInfo.value.currentStageIndex));
-});
+const stageDefinitions = computed(() =>
+  getUpgradeStageDefinitions(
+    effectiveDeployMode.value,
+    progressInfo.value?.operationType ?? "Rollback"
+  )
+);
+
+const skippedStagesNotice = computed(() =>
+  getSkippedStagesLabel(effectiveDeployMode.value)
+);
+
+const activeStepIndex = computed(() =>
+  resolveUpgradeActiveStepIndex(progressInfo.value, stageDefinitions.value)
+);
 
 const processStepStatus = computed<"process" | "finish" | "error" | "wait">(
-  () => {
-    const status = progressInfo.value?.status;
-    if (!status) return "process";
-    if (status === "Succeeded") return "finish";
-    if (status === "Failed" || status === "RolledBack") return "error";
-    return "process";
-  }
+  () => resolveUpgradeStepStatus(progressInfo.value?.status)
 );
 
 const statusTagMap: Record<
@@ -216,11 +217,12 @@ async function handleRollback(backup: ServiceBackupItem) {
       upgradeLogId: accepted.upgradeLogId,
       serviceId: accepted.serviceId,
       serviceName: accepted.serviceName,
+      deployMode: props.service.deployMode ?? "WindowsService",
       operationType: accepted.operationType,
       status: accepted.status,
       isTerminal: false,
       currentStageIndex: 0,
-      totalStages: 6,
+      totalStages: stageDefinitions.value.length,
       healthCheckSeconds: 0,
       healthCheckRemainingSeconds: null,
       autoRolledBack: false,
@@ -376,11 +378,21 @@ onDeactivated(() => {
         class="border border-gray-200 dark:border-gray-700 rounded p-3 flex flex-col gap-3"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="text-sm font-medium">
-            实时回滚进度
-            <span v-if="isPolling" class="text-xs font-normal text-blue-500 ml-2">
-              （每秒自动刷新，关闭抽屉后后台继续执行）
-            </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="text-sm font-medium">
+              实时回滚进度
+              <span v-if="isPolling" class="text-xs font-normal text-blue-500 ml-2">
+                （每秒自动刷新，关闭抽屉后后台继续执行）
+              </span>
+            </div>
+            <el-tag
+              v-if="skippedStagesNotice"
+              size="small"
+              type="info"
+              effect="plain"
+            >
+              {{ skippedStagesNotice }}
+            </el-tag>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <el-tag
