@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SqlSugar;
 using Volo.Abp;
@@ -128,9 +129,10 @@ public class NotificationSecretProtectionTests : IDisposable
     }
 
     [Fact]
-    public void PersistentDataProtectionWithDpapi_RoundTrip_IdempotentProtect_LegacyPlaintextAndReload()
+    public void PersistentDataProtectionWithDpapi_RoundTrip_AlwaysEncryptsLiteralPrefixAndReloads()
     {
         const string secret = "Smtp!P@ss#2026_中文密钥";
+        const string literalPrefixSecret = "enc:v1:my-literal-plaintext-secret";
 
         // 空串原样返回
         Assert.Equal(string.Empty, _protectorA.Protect(string.Empty));
@@ -139,12 +141,18 @@ public class NotificationSecretProtectionTests : IDisposable
         Assert.False(_protectorA.IsProtected(""));
         Assert.False(_protectorA.IsProtected(secret));
 
-        // 加密输出 enc:v1: 前缀且幂等
+        // 加密输出 enc:v1: 前缀且不含原文
         var encrypted = _protectorA.Protect(secret);
         Assert.StartsWith(INotificationSecretProtector.ProtectedPrefix, encrypted, StringComparison.Ordinal);
         Assert.DoesNotContain(secret, encrypted, StringComparison.Ordinal);
         Assert.True(_protectorA.IsProtected(encrypted));
-        Assert.Equal(encrypted, _protectorA.Protect(encrypted));
+
+        // 字面量以 enc:v1: 开头的明文也必须被正常加密而非跳过
+        var encryptedLiteralPrefix = _protectorA.Protect(literalPrefixSecret);
+        Assert.StartsWith(INotificationSecretProtector.ProtectedPrefix, encryptedLiteralPrefix, StringComparison.Ordinal);
+        Assert.NotEqual(literalPrefixSecret, encryptedLiteralPrefix);
+        Assert.DoesNotContain("my-literal-plaintext-secret", encryptedLiteralPrefix, StringComparison.Ordinal);
+        Assert.Equal(literalPrefixSecret, _protectorA.Unprotect(encryptedLiteralPrefix));
 
         // 同一密钥环目录重新构建 Provider 后（模拟重启进程）可正常解密
         Assert.True(Directory.GetFiles(_keyRingDirA, "key-*.xml").Length > 0);
@@ -152,9 +160,191 @@ public class NotificationSecretProtectionTests : IDisposable
         var reloadedProtector = new DataProtectionNotificationSecretProtector(
             reloadedProvider.GetRequiredService<IDataProtectionProvider>());
         Assert.Equal(secret, reloadedProtector.Unprotect(encrypted));
+        Assert.Equal(literalPrefixSecret, reloadedProtector.Unprotect(encryptedLiteralPrefix));
 
         // 旧库无前缀明文兼容直接返回
         Assert.Equal("legacy-plain-secret", reloadedProtector.Unprotect("legacy-plain-secret"));
+    }
+
+    [Fact]
+    public async Task LiteralProtectedPrefixSecret_EncryptsPreservesOnMaskEditAndDecryptsOnSend()
+    {
+        const string literalSecret = "enc:v1:my-literal-plaintext-secret";
+
+        var sampleMsg = AlertDispatcher.BuildAlertMessage(
+            Guid.NewGuid(),
+            "OrderSvc",
+            "订单服务",
+            AlertEventTypeEnum.ServiceStoppedUnexpectedly,
+            null,
+            "进程异常退出",
+            new DateTime(2026, 12, 30, 10, 0, 0),
+            "ERROR boom");
+
+        // 1. 创建含 "enc:v1:..." 字面量明文的 SMTP / Feishu / CustomWebhook 渠道
+        var smtpCreated = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
+        {
+            Name = "字面量前缀SMTP",
+            ChannelType = NotificationChannelTypeEnum.Smtp,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                host = "smtp.example.com",
+                port = 465,
+                securityMode = "SslOnConnect",
+                username = "ops@example.com",
+                password = literalSecret,
+                fromAddress = "ops@example.com",
+                toAddresses = "admin@example.com"
+            })
+        });
+
+        var feishuCreated = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
+        {
+            Name = "字面量前缀飞书",
+            ChannelType = NotificationChannelTypeEnum.Feishu,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/literal-prefix",
+                secret = literalSecret,
+                atAll = false
+            })
+        });
+
+        var customCreated = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
+        {
+            Name = "字面量前缀自定义Webhook",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://hooks.internal.local/v1/literal-prefix",
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["Authorization"] = literalSecret
+                }
+            })
+        });
+
+        // 2. 验证落库均为 enc:v1: 密文、不同于原文、不含原文子串，且 Unprotect 精确还原字面量明文
+        var smtpRow = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == smtpCreated.Id);
+        var smtpCipher = Deserialize<SmtpChannelConfig>(smtpRow.ConfigJson).Password!;
+        Assert.StartsWith(INotificationSecretProtector.ProtectedPrefix, smtpCipher, StringComparison.Ordinal);
+        Assert.NotEqual(literalSecret, smtpCipher);
+        Assert.DoesNotContain("my-literal-plaintext-secret", smtpCipher, StringComparison.Ordinal);
+        Assert.Equal(literalSecret, _protectorA.Unprotect(smtpCipher));
+
+        var feishuRow = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == feishuCreated.Id);
+        var feishuCipher = Deserialize<ImWebhookChannelConfig>(feishuRow.ConfigJson).Secret!;
+        Assert.StartsWith(INotificationSecretProtector.ProtectedPrefix, feishuCipher, StringComparison.Ordinal);
+        Assert.NotEqual(literalSecret, feishuCipher);
+        Assert.DoesNotContain("my-literal-plaintext-secret", feishuCipher, StringComparison.Ordinal);
+        Assert.Equal(literalSecret, _protectorA.Unprotect(feishuCipher));
+
+        var customRow = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == customCreated.Id);
+        var customCipher = Deserialize<CustomWebhookChannelConfig>(customRow.ConfigJson).Headers!["Authorization"];
+        Assert.StartsWith(INotificationSecretProtector.ProtectedPrefix, customCipher, StringComparison.Ordinal);
+        Assert.NotEqual(literalSecret, customCipher);
+        Assert.DoesNotContain("my-literal-plaintext-secret", customCipher, StringComparison.Ordinal);
+        Assert.Equal(literalSecret, _protectorA.Unprotect(customCipher));
+
+        // 3. PUT 传 "******" 保留编辑：必须复用原密文（无二次加密）且解密仍精确还原该字面量明文
+        await _appService.UpdateChannelAsync(smtpCreated.Id, new NotificationChannelCreateUpdateInput
+        {
+            Name = "字面量前缀SMTP-已编辑",
+            ChannelType = NotificationChannelTypeEnum.Smtp,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                host = "smtp.example.com",
+                port = 587,
+                securityMode = "StartTls",
+                username = "ops@example.com",
+                password = NotificationConfigSanitizer.SecretMask,
+                fromAddress = "ops@example.com",
+                toAddresses = "admin@example.com"
+            })
+        });
+        var smtpRowAfterEdit = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == smtpCreated.Id);
+        Assert.Equal(smtpCipher, Deserialize<SmtpChannelConfig>(smtpRowAfterEdit.ConfigJson).Password);
+
+        await _appService.UpdateChannelAsync(feishuCreated.Id, new NotificationChannelCreateUpdateInput
+        {
+            Name = "字面量前缀飞书-已编辑",
+            ChannelType = NotificationChannelTypeEnum.Feishu,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/literal-prefix",
+                secret = NotificationConfigSanitizer.SecretMask,
+                atAll = true
+            })
+        });
+        var feishuRowAfterEdit = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == feishuCreated.Id);
+        Assert.Equal(feishuCipher, Deserialize<ImWebhookChannelConfig>(feishuRowAfterEdit.ConfigJson).Secret);
+
+        await _appService.UpdateChannelAsync(customCreated.Id, new NotificationChannelCreateUpdateInput
+        {
+            Name = "字面量前缀自定义Webhook-已编辑",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://hooks.internal.local/v1/literal-prefix",
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["Authorization"] = NotificationConfigSanitizer.SecretMask
+                }
+            })
+        });
+        var customRowAfterEdit = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == customCreated.Id);
+        Assert.Equal(customCipher, Deserialize<CustomWebhookChannelConfig>(customRowAfterEdit.ConfigJson).Headers!["Authorization"]);
+
+        // 4. 发送解密验证：三类渠道均精确还原字面量明文 "enc:v1:my-literal-plaintext-secret"
+        var smtpTransport = new RecordingSmtpTransport();
+        var smtpChannel = new SmtpNotificationChannel(smtpTransport, _protectorA, NullLogger<SmtpNotificationChannel>.Instance);
+        var smtpSendResult = await smtpChannel.SendAsync(smtpRowAfterEdit, sampleMsg);
+        Assert.True(smtpSendResult.IsSuccess);
+        Assert.Equal(literalSecret, Assert.Single(smtpTransport.CapturedRequests).Password);
+
+        var fixedUtc = new DateTimeOffset(2026, 12, 30, 10, 0, 0, TimeSpan.Zero);
+        string? capturedFeishuBody = null;
+        var feishuHandler = new StubHttpMessageHandler(req =>
+        {
+            capturedFeishuBody = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"code":0,"msg":"success"}""", Encoding.UTF8, "application/json")
+            };
+        });
+        var imChannel = new ImWebhookNotificationChannel(
+            new StubHttpClientFactory(feishuHandler),
+            _protectorA,
+            NullLogger<ImWebhookNotificationChannel>.Instance,
+            () => fixedUtc);
+        var feishuSendResult = await imChannel.SendAsync(feishuRowAfterEdit, sampleMsg);
+        Assert.True(feishuSendResult.IsSuccess);
+        using (var doc = JsonDocument.Parse(capturedFeishuBody!))
+        {
+            var expectedSign = ImWebhookNotificationChannel.ComputeFeishuSign(
+                fixedUtc.ToUnixTimeSeconds().ToString(),
+                literalSecret);
+            Assert.Equal(expectedSign, doc.RootElement.GetProperty("sign").GetString());
+        }
+
+        string? capturedCustomAuth = null;
+        var customHandler = new StubHttpMessageHandler(req =>
+        {
+            capturedCustomAuth = req.Headers.TryGetValues("Authorization", out var vals) ? string.Join(",", vals) : null;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("ok", Encoding.UTF8, "text/plain")
+            };
+        });
+        var customChannel = new CustomWebhookNotificationChannel(
+            new StubHttpClientFactory(customHandler),
+            _protectorA,
+            NullLogger<CustomWebhookNotificationChannel>.Instance);
+        var customSendResult = await customChannel.SendAsync(customRowAfterEdit, sampleMsg);
+        Assert.True(customSendResult.IsSuccess);
+        Assert.Equal(literalSecret, capturedCustomAuth);
     }
 
     [Fact]
@@ -606,6 +796,297 @@ public class NotificationSecretProtectionTests : IDisposable
         Assert.Contains(NotificationConfigSanitizer.SecretMask, customResult.ErrorMessage!);
     }
 
+    [Fact]
+    public async Task Migration_MalformedJsonRow_LogsWarningIncrementsSkippedInvalidAndMigratesValidRows()
+    {
+        var invalidId = Guid.NewGuid();
+        var validId = Guid.NewGuid();
+        const string brokenJson = "{broken-json-without-closing";
+
+        await _db.Insertable(new List<NotificationChannelEntity>
+        {
+            new(invalidId)
+            {
+                Name = "畸形JSON渠道",
+                ChannelType = NotificationChannelTypeEnum.Smtp,
+                ConfigJson = brokenJson
+            },
+            new(validId)
+            {
+                Name = "正常明文飞书渠道",
+                ChannelType = NotificationChannelTypeEnum.Feishu,
+                ConfigJson = JsonSerializer.Serialize(new
+                {
+                    webhookUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/valid-row",
+                    secret = "valid-legacy-feishu-secret",
+                    atAll = false
+                })
+            }
+        }).ExecuteCommandAsync();
+
+        var recordingLogger = new RecordingLogger<NotificationSecretEncryptionMigration>();
+        var migration = new NotificationSecretEncryptionMigration(_protectorA, recordingLogger);
+
+        var result = await migration.MigratePlaintextSecretsAsync(_db);
+
+        Assert.True(result.TableExists);
+        Assert.Equal(2, result.ScannedCount);
+        Assert.Equal(1, result.MigratedCount);
+        Assert.Equal(1, result.SkippedInvalidCount);
+
+        // 验证记录了带异常与渠道信息的 Warning 日志
+        var warningEntry = Assert.Single(recordingLogger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.IsType<JsonException>(warningEntry.Exception);
+        Assert.Contains(invalidId.ToString(), warningEntry.Message, StringComparison.Ordinal);
+        Assert.Contains("畸形JSON渠道", warningEntry.Message, StringComparison.Ordinal);
+
+        // 畸形行原样保留，同表合法行正常加密落库
+        var invalidRowAfter = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == invalidId);
+        Assert.Equal(brokenJson, invalidRowAfter.ConfigJson);
+
+        var validRowAfter = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == validId);
+        Assert.DoesNotContain("valid-legacy-feishu-secret", validRowAfter.ConfigJson);
+        var validCfgAfter = Deserialize<ImWebhookChannelConfig>(validRowAfter.ConfigJson);
+        Assert.True(_protectorA.IsProtected(validCfgAfter.Secret));
+        Assert.Equal("valid-legacy-feishu-secret", _protectorA.Unprotect(validCfgAfter.Secret!));
+    }
+
+    [Fact]
+    public async Task Migration_ClearsSoftDeleteFilter_EncryptsDeletedRowsAndIsIdempotentOnSecondRun()
+    {
+        var filteredConfig = new ConnectionConfig
+        {
+            DbType = DbType.Sqlite,
+            ConnectionString = "DataSource=data/secret-protection-softdelete.db",
+            IsAutoCloseConnection = true,
+            ConfigureExternalServices = new ConfigureExternalServices
+            {
+                EntityService = (propertyInfo, columnInfo) =>
+                {
+                    if (new NullabilityInfoContext().Create(propertyInfo).WriteState is NullabilityState.Nullable)
+                    {
+                        columnInfo.IsNullable = true;
+                    }
+
+                    if (propertyInfo.Name == nameof(IHasConcurrencyStamp.ConcurrencyStamp))
+                    {
+                        columnInfo.IsEnableUpdateVersionValidation = true;
+                    }
+
+                    if (propertyInfo.PropertyType == typeof(ExtraPropertyDictionary))
+                    {
+                        columnInfo.IsIgnore = true;
+                    }
+
+                    if (propertyInfo.Name == nameof(Entity<object>.Id))
+                    {
+                        columnInfo.IsPrimarykey = true;
+                    }
+                }
+            }
+        };
+
+        SqliteConnectionStringHelper.ConfigureSqliteConnectionConfig(filteredConfig, 5000, _tempDir);
+        using var filteredDb = new SqlSugarClient(filteredConfig);
+        SqliteConnectionStringHelper.AttachBusyTimeoutOnOpen(filteredDb, 5000);
+        SqliteConnectionStringHelper.EnsureWalAndBusyTimeout(filteredDb, 5000);
+        filteredDb.CodeFirst.InitTables<NotificationChannelEntity>();
+
+        // 模拟 DefaultSqlSugarDbContext 注册 ISoftDelete 全局查询/更新过滤器
+        filteredDb.QueryFilter.AddTableFilter<ISoftDelete>(entity => !entity.IsDeleted);
+
+        var activeId = Guid.NewGuid();
+        var deletedId = Guid.NewGuid();
+
+        await filteredDb.Insertable(new List<NotificationChannelEntity>
+        {
+            new(activeId)
+            {
+                Name = "在用明文SMTP",
+                ChannelType = NotificationChannelTypeEnum.Smtp,
+                IsDeleted = false,
+                ConfigJson = JsonSerializer.Serialize(new
+                {
+                    host = "smtp.active.local",
+                    port = 465,
+                    username = "active@example.com",
+                    password = "active-plain-password",
+                    fromAddress = "active@example.com",
+                    toAddresses = "ops@example.com"
+                })
+            },
+            new(deletedId)
+            {
+                Name = "已软删除明文飞书",
+                ChannelType = NotificationChannelTypeEnum.Feishu,
+                IsDeleted = true,
+                ConfigJson = JsonSerializer.Serialize(new
+                {
+                    webhookUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/deleted",
+                    secret = "deleted-plain-secret",
+                    atAll = false
+                })
+            }
+        }).ExecuteCommandAsync();
+
+        // 确认 ISoftDelete 全局过滤器生效：默认查询仅可见 1 条未删除记录
+        var visibleWithoutClear = await filteredDb.Queryable<NotificationChannelEntity>().ToListAsync();
+        Assert.Single(visibleWithoutClear);
+        Assert.Equal(activeId, visibleWithoutClear[0].Id);
+
+        var migration = new NotificationSecretEncryptionMigration(
+            _protectorA,
+            NullLogger<NotificationSecretEncryptionMigration>.Instance);
+
+        // 首次迁移：在用行与已软删除行均被加密，全表零明文残留
+        var firstRun = await migration.MigratePlaintextSecretsAsync(filteredDb);
+        Assert.True(firstRun.TableExists);
+        Assert.Equal(2, firstRun.ScannedCount);
+        Assert.Equal(2, firstRun.MigratedCount);
+        Assert.Equal(0, firstRun.SkippedInvalidCount);
+
+        var activeAfter1 = await filteredDb.Queryable<NotificationChannelEntity>()
+            .ClearFilter<ISoftDelete>()
+            .FirstAsync(x => x.Id == activeId);
+        var deletedAfter1 = await filteredDb.Queryable<NotificationChannelEntity>()
+            .ClearFilter<ISoftDelete>()
+            .FirstAsync(x => x.Id == deletedId);
+
+        Assert.DoesNotContain("active-plain-password", activeAfter1.ConfigJson);
+        var activeCfg = Deserialize<SmtpChannelConfig>(activeAfter1.ConfigJson);
+        Assert.True(_protectorA.IsProtected(activeCfg.Password));
+        Assert.Equal("active-plain-password", _protectorA.Unprotect(activeCfg.Password!));
+
+        Assert.True(deletedAfter1.IsDeleted);
+        Assert.DoesNotContain("deleted-plain-secret", deletedAfter1.ConfigJson);
+        var deletedCfg = Deserialize<ImWebhookChannelConfig>(deletedAfter1.ConfigJson);
+        Assert.True(_protectorA.IsProtected(deletedCfg.Secret));
+        Assert.Equal("deleted-plain-secret", _protectorA.Unprotect(deletedCfg.Secret!));
+
+        // 二次迁移：零写入严格幂等
+        var secondRun = await migration.MigratePlaintextSecretsAsync(filteredDb);
+        Assert.Equal(2, secondRun.ScannedCount);
+        Assert.Equal(0, secondRun.MigratedCount);
+        Assert.Equal(0, secondRun.SkippedInvalidCount);
+
+        var activeAfter2 = await filteredDb.Queryable<NotificationChannelEntity>()
+            .ClearFilter<ISoftDelete>()
+            .FirstAsync(x => x.Id == activeId);
+        var deletedAfter2 = await filteredDb.Queryable<NotificationChannelEntity>()
+            .ClearFilter<ISoftDelete>()
+            .FirstAsync(x => x.Id == deletedId);
+        Assert.Equal(activeAfter1.ConfigJson, activeAfter2.ConfigJson);
+        Assert.Equal(deletedAfter1.ConfigJson, deletedAfter2.ConfigJson);
+    }
+
+    [Fact]
+    public async Task CustomWebhook_PreserveSensitiveHeader_MatchesTrimmedHeaderKeyOnUpdate()
+    {
+        var created = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
+        {
+            Name = "带空格Header保留测试",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://hooks.internal.local/v1/trim-header",
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["Authorization"] = "Bearer orig-trimmed-auth-token",
+                    ["X-Api-Key"] = "orig-trimmed-api-key",
+                    ["X-Env"] = "prod"
+                }
+            })
+        });
+
+        var origRow = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
+        var origCfg = Deserialize<CustomWebhookChannelConfig>(origRow.ConfigJson);
+        var origAuthCipher = origCfg.Headers!["Authorization"];
+        var origApiKeyCipher = origCfg.Headers["X-Api-Key"];
+
+        // 更新时传入带前后空格（及大小写变化）的敏感 Header 键名与 "******"/""
+        await _appService.UpdateChannelAsync(created.Id, new NotificationChannelCreateUpdateInput
+        {
+            Name = "带空格Header保留测试-已编辑",
+            ChannelType = NotificationChannelTypeEnum.CustomWebhook,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://hooks.internal.local/v1/trim-header",
+                httpMethod = "POST",
+                headers = new Dictionary<string, string>
+                {
+                    ["  Authorization  "] = NotificationConfigSanitizer.SecretMask,
+                    ["  x-api-key  "] = "",
+                    ["  X-Env  "] = "staging"
+                }
+            })
+        });
+
+        var updatedRow = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
+        var updatedCfg = Deserialize<CustomWebhookChannelConfig>(updatedRow.ConfigJson);
+        Assert.NotNull(updatedCfg.Headers);
+        Assert.Equal(origAuthCipher, updatedCfg.Headers!["Authorization"]);
+        Assert.Equal(origApiKeyCipher, updatedCfg.Headers["x-api-key"]);
+        Assert.Equal("Bearer orig-trimmed-auth-token", _protectorA.Unprotect(updatedCfg.Headers["Authorization"]));
+        Assert.Equal("orig-trimmed-api-key", _protectorA.Unprotect(updatedCfg.Headers["x-api-key"]));
+        Assert.Equal("staging", updatedCfg.Headers["X-Env"]);
+    }
+
+    [Fact]
+    public async Task ImWebhook_BusinessErrorResponse_RedactsBothPlaintextAndRawStoredSecret()
+    {
+        const string plainSecret = "FeishuBizErrPlainSecret!123";
+        var created = await _appService.CreateChannelAsync(new NotificationChannelCreateUpdateInput
+        {
+            Name = "飞书业务错误脱敏测试",
+            ChannelType = NotificationChannelTypeEnum.Feishu,
+            ConfigJson = JsonSerializer.Serialize(new
+            {
+                webhookUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/biz-err-redact",
+                secret = plainSecret,
+                atAll = false
+            })
+        });
+
+        var entity = await _db.Queryable<NotificationChannelEntity>().FirstAsync(x => x.Id == created.Id);
+        var rawStoredSecret = Deserialize<ImWebhookChannelConfig>(entity.ConfigJson).Secret!;
+        Assert.True(_protectorA.IsProtected(rawStoredSecret));
+
+        var sampleMsg = AlertDispatcher.BuildAlertMessage(
+            Guid.NewGuid(),
+            "PaySvc",
+            "支付服务",
+            AlertEventTypeEnum.ServiceStoppedUnexpectedly,
+            null,
+            "进程异常退出",
+            new DateTime(2026, 12, 30, 10, 0, 0),
+            "ERROR boom");
+
+        // HTTP 200 但业务错误响应同时回显了 rawStoredSecret 与 plainSecret
+        var bizErrorJson = JsonSerializer.Serialize(new
+        {
+            code = 19021,
+            msg = $"sign invalid: stored={rawStoredSecret}, plain={plainSecret}"
+        });
+        var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(bizErrorJson, Encoding.UTF8, "application/json")
+        });
+
+        var imChannel = new ImWebhookNotificationChannel(
+            new StubHttpClientFactory(handler),
+            _protectorA,
+            NullLogger<ImWebhookNotificationChannel>.Instance);
+
+        var result = await imChannel.SendAsync(entity, sampleMsg);
+
+        Assert.False(result.IsSuccess);
+        Assert.NotNull(result.ErrorMessage);
+        Assert.DoesNotContain(rawStoredSecret, result.ErrorMessage!, StringComparison.Ordinal);
+        Assert.DoesNotContain(plainSecret, result.ErrorMessage!, StringComparison.Ordinal);
+        Assert.Contains(NotificationConfigSanitizer.SecretMask, result.ErrorMessage!, StringComparison.Ordinal);
+    }
+
     private static ServiceProvider BuildPersistentDataProtectionProvider(string keysDirectory)
     {
         var services = new ServiceCollection();
@@ -697,5 +1178,30 @@ public class NotificationSecretProtectionTests : IDisposable
         private readonly HttpMessageHandler _handler;
         public StubHttpClientFactory(HttpMessageHandler handler) => _handler = handler;
         public HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => NullScope.Instance;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Entries.Add((logLevel, formatter(state, exception), exception));
+        }
+
+        private sealed class NullScope : IDisposable
+        {
+            public static readonly NullScope Instance = new();
+            public void Dispose() { }
+        }
     }
 }

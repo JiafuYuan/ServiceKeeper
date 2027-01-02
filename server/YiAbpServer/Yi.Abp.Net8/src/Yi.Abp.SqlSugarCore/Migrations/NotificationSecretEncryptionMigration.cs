@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using SqlSugar;
+using Volo.Abp;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Managers;
 using Yi.Framework.SqlSugarCore.Abstractions;
@@ -60,6 +61,7 @@ namespace Yi.Abp.SqlSugarCore.Migrations
             }
 
             var channels = await db.Queryable<NotificationChannelEntity>()
+                .ClearFilter<ISoftDelete>()
                 .Select(x => new { x.Id, x.Name, x.ChannelType, x.ConfigJson })
                 .ToListAsync();
 
@@ -81,6 +83,8 @@ namespace Yi.Abp.SqlSugarCore.Migrations
                         continue;
                     }
 
+                    // SqlSugar 的 Updateable 默认不启用 QueryFilter（仅在显式调用 EnableQueryFilter() 时生效），
+                    // 结合上方 Queryable.ClearFilter<ISoftDelete>() 可确保已软删除行同样被定向更新加密。
                     var affected = await db.Updateable<NotificationChannelEntity>()
                         .SetColumns(x => x.ConfigJson == encryptedConfigJson)
                         .Where(x => x.Id == row.Id)

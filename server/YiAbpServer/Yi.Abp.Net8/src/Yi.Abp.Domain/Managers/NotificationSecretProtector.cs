@@ -12,10 +12,20 @@ namespace Yi.Abp.Domain.Managers
     {
         public const string ProtectedPrefix = "enc:v1:";
 
+        /// <summary>
+        /// 对非空明文始终执行一次静态加密并封装 enc:v1: 前缀（即使明文本身以 enc:v1: 开头也不跳过）；
+        /// 调用方如需保留已落库密文，应先通过 IsProtected 判定或直接复用原密文。
+        /// </summary>
         string Protect(string plainText);
 
+        /// <summary>
+        /// 解密带 enc:v1: 前缀的密文；无前缀的历史明文按兼容模式原样返回。
+        /// </summary>
         string Unprotect(string storedValue);
 
+        /// <summary>
+        /// 判断存储值是否带有 enc:v1: 密文前缀。
+        /// </summary>
         bool IsProtected(string? storedValue);
     }
 
@@ -48,11 +58,6 @@ namespace Yi.Abp.Domain.Managers
             if (string.IsNullOrEmpty(plainText))
             {
                 return string.Empty;
-            }
-
-            if (IsProtected(plainText))
-            {
-                return plainText;
             }
 
             var protectedPayload = _protector.Protect(plainText);

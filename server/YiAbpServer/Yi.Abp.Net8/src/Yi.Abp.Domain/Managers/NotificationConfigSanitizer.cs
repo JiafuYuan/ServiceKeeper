@@ -279,7 +279,10 @@ namespace Yi.Abp.Domain.Managers
                                 existingLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                                 foreach (var kv in existing.Headers)
                                 {
-                                    existingLookup[kv.Key] = kv.Value;
+                                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                                    {
+                                        existingLookup[kv.Key.Trim()] = kv.Value;
+                                    }
                                 }
                             }
                         }
@@ -295,7 +298,7 @@ namespace Yi.Abp.Domain.Managers
                                 if (canPreserveExisting &&
                                     IsSecretPlaceholderOrEmpty(val) &&
                                     existingLookup != null &&
-                                    existingLookup.TryGetValue(key, out var existingVal))
+                                    existingLookup.TryGetValue(key.Trim(), out var existingVal))
                                 {
                                     if (secretProtector != null && !string.IsNullOrEmpty(existingVal))
                                     {
@@ -359,7 +362,8 @@ namespace Yi.Abp.Domain.Managers
         }
 
         /// <summary>
-        /// 尝试将配置 JSON 中未带 enc:v1: 前缀的明文敏感字段就地加密（供启动兼容迁移幂等调用）
+        /// 尝试将配置 JSON 中未带 enc:v1: 前缀的明文敏感字段就地加密（供启动兼容迁移幂等调用）。
+        /// 非空配置 JSON 反序列化失败时抛出 <see cref="JsonException"/>，由调用方按单行隔离记录警告并跳过。
         /// </summary>
         public static bool TryEncryptPlaintextSecrets(
             NotificationChannelTypeEnum channelType,
@@ -379,9 +383,8 @@ namespace Yi.Abp.Domain.Managers
             {
                 case NotificationChannelTypeEnum.Smtp:
                 {
-                    var cfg = TryDeserialize<SmtpChannelConfig>(configJson);
-                    if (cfg == null ||
-                        string.IsNullOrEmpty(cfg.Password) ||
+                    var cfg = DeserializeStrict<SmtpChannelConfig>(configJson);
+                    if (string.IsNullOrEmpty(cfg.Password) ||
                         secretProtector.IsProtected(cfg.Password))
                     {
                         return false;
@@ -396,9 +399,8 @@ namespace Yi.Abp.Domain.Managers
                 case NotificationChannelTypeEnum.DingTalk:
                 case NotificationChannelTypeEnum.WeCom:
                 {
-                    var cfg = TryDeserialize<ImWebhookChannelConfig>(configJson);
-                    if (cfg == null ||
-                        string.IsNullOrEmpty(cfg.Secret) ||
+                    var cfg = DeserializeStrict<ImWebhookChannelConfig>(configJson);
+                    if (string.IsNullOrEmpty(cfg.Secret) ||
                         secretProtector.IsProtected(cfg.Secret))
                     {
                         return false;
@@ -411,8 +413,8 @@ namespace Yi.Abp.Domain.Managers
 
                 case NotificationChannelTypeEnum.CustomWebhook:
                 {
-                    var cfg = TryDeserialize<CustomWebhookChannelConfig>(configJson);
-                    if (cfg?.Headers == null || cfg.Headers.Count == 0)
+                    var cfg = DeserializeStrict<CustomWebhookChannelConfig>(configJson);
+                    if (cfg.Headers == null || cfg.Headers.Count == 0)
                     {
                         return false;
                     }
@@ -771,6 +773,12 @@ namespace Yi.Abp.Domain.Managers
             {
                 throw new UserFriendlyException($"{channelLabel} 渠道配置 JSON 格式不合法：{ex.Message}");
             }
+        }
+
+        private static T DeserializeStrict<T>(string json) where T : class
+        {
+            return JsonSerializer.Deserialize<T>(json, ReadJsonOptions)
+                   ?? throw new JsonException($"通知渠道配置 JSON 反序列化结果为空（目标类型：{typeof(T).Name}）。");
         }
 
         private static T? TryDeserialize<T>(string? json) where T : class

@@ -150,7 +150,7 @@ namespace Yi.Abp.Domain.Managers
                     return new NotificationSendResult
                     {
                         IsSuccess = false,
-                        ErrorMessage = TruncateAndRedact(bizError, secret, targetUrl),
+                        ErrorMessage = TruncateAndRedact(bizError, secret, rawStoredSecret, targetUrl),
                         DurationMs = sw.ElapsedMilliseconds
                     };
                 }
