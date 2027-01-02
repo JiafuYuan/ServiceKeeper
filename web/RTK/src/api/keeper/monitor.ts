@@ -6,7 +6,7 @@ import type {
   ServiceStatus
 } from "./service";
 
-export type AppHealthStatus = "NotConfigured" | "Healthy" | "Unhealthy";
+export type AppHealthStatus = "NotConfigured" | "Unknown" | "Healthy" | "Unhealthy";
 
 export interface MonitorEngineStatus {
   isEngineRunning: boolean;

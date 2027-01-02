@@ -588,9 +588,12 @@ namespace Yi.Abp.Application.Services
             }
 
             var service = await _serviceRepository.GetFirstAsync(x => x.Id == entity.ServiceId);
+            var healthCheckType = service?.HealthCheckType ?? HealthCheckTypeEnum.None;
             var healthCheckSeconds = service == null
                 ? _options.DefaultHealthCheckSeconds
-                : (service.DeployMode == ServiceDeployModeEnum.WebDirectory ? 0 : Math.Max(0, service.HealthCheckSeconds));
+                : (service.DeployMode == ServiceDeployModeEnum.WebDirectory && healthCheckType == HealthCheckTypeEnum.None
+                    ? 0
+                    : Math.Max(0, service.HealthCheckSeconds));
 
             var steps = DeserializeSteps(entity.StepsLogJson);
             var skippedFiles = DeserializeSkippedFiles(entity.SkippedFilesJson);
@@ -624,6 +627,7 @@ namespace Yi.Abp.Application.Services
                 ServiceId = entity.ServiceId,
                 ServiceName = entity.ServiceName,
                 DeployMode = service?.DeployMode ?? ServiceDeployModeEnum.WindowsService,
+                HealthCheckType = healthCheckType,
                 OperationType = entity.OperationType,
                 Status = entity.Status,
                 IsTerminal = isTerminal,

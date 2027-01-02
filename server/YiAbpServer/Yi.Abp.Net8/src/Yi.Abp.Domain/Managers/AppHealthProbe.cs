@@ -19,6 +19,7 @@ namespace Yi.Abp.Domain.Managers
         public const string DefaultTcpHost = "127.0.0.1";
 
         public const string StatusNotConfigured = "NotConfigured";
+        public const string StatusUnknown = "Unknown";
         public const string StatusHealthy = "Healthy";
         public const string StatusUnhealthy = "Unhealthy";
     }

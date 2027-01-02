@@ -3,7 +3,7 @@ import { ref, computed, watch, onBeforeUnmount, onDeactivated } from "vue";
 import { ElMessageBox } from "element-plus";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
-import type { ServiceDeployMode } from "@/api/keeper/service";
+import type { HealthCheckType, ServiceDeployMode } from "@/api/keeper/service";
 import {
   getServiceBackups,
   rollbackServiceAsync,
@@ -23,6 +23,8 @@ export interface BackupRollbackServiceTarget {
   deployMode?: ServiceDeployMode;
   displayName?: string;
   currentVersion?: string | null;
+  healthCheckType?: HealthCheckType;
+  healthCheckSeconds?: number;
 }
 
 const props = defineProps<{
@@ -64,15 +66,28 @@ const effectiveDeployMode = computed(
     "WindowsService"
 );
 
+const effectiveHealthCheckType = computed<HealthCheckType>(
+  () =>
+    progressInfo.value?.healthCheckType ??
+    props.service?.healthCheckType ??
+    "None"
+);
+
 const stageDefinitions = computed(() =>
   getUpgradeStageDefinitions(
     effectiveDeployMode.value,
-    progressInfo.value?.operationType ?? "Rollback"
+    progressInfo.value?.operationType ?? "Rollback",
+    effectiveHealthCheckType.value,
+    progressInfo.value?.steps
   )
 );
 
 const skippedStagesNotice = computed(() =>
-  getSkippedStagesLabel(effectiveDeployMode.value)
+  getSkippedStagesLabel(
+    effectiveDeployMode.value,
+    effectiveHealthCheckType.value,
+    progressInfo.value?.steps
+  )
 );
 
 const activeStepIndex = computed(() =>
@@ -213,17 +228,25 @@ async function handleRollback(backup: ServiceBackupItem) {
       restorePreservedFiles: restorePreservedFiles.value
     });
     const accepted = res.data;
+    const svcDeployMode = props.service.deployMode ?? "WindowsService";
+    const svcHealthCheckType: HealthCheckType =
+      props.service.healthCheckType ?? "None";
+    const initialHealthCheckSeconds =
+      svcDeployMode === "WebDirectory" && svcHealthCheckType === "None"
+        ? 0
+        : (props.service.healthCheckSeconds ?? 15);
     progressInfo.value = {
       upgradeLogId: accepted.upgradeLogId,
       serviceId: accepted.serviceId,
       serviceName: accepted.serviceName,
-      deployMode: props.service.deployMode ?? "WindowsService",
+      deployMode: svcDeployMode,
+      healthCheckType: svcHealthCheckType,
       operationType: accepted.operationType,
       status: accepted.status,
       isTerminal: false,
       currentStageIndex: 0,
       totalStages: stageDefinitions.value.length,
-      healthCheckSeconds: 0,
+      healthCheckSeconds: initialHealthCheckSeconds,
       healthCheckRemainingSeconds: null,
       autoRolledBack: false,
       durationMs: 0,
@@ -281,6 +304,24 @@ onDeactivated(() => {
         <div class="flex flex-col gap-1">
           <div class="text-xs text-gray-500">
             备份存储目录：<code class="font-mono">backups/{{ service.serviceName }}/&lt;yyyy-MM-dd_HHmmss&gt;/</code>
+            <span
+              v-if="
+                service.deployMode !== 'WebDirectory' ||
+                (service.healthCheckType && service.healthCheckType !== 'None')
+              "
+              class="ml-2"
+            >
+              · 健康观察窗口 {{ service.healthCheckSeconds ?? 15 }} 秒
+              <el-tag
+                v-if="service.healthCheckType && service.healthCheckType !== 'None'"
+                size="small"
+                type="success"
+                effect="plain"
+                class="ml-1"
+              >
+                {{ service.healthCheckType }} 探活
+              </el-tag>
+            </span>
           </div>
           <el-checkbox
             v-model="restorePreservedFiles"

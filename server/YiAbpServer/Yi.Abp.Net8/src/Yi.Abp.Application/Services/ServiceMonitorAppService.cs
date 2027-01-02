@@ -262,9 +262,9 @@ namespace Yi.Abp.Application.Services
         [HttpPost("run-retention-cleanup")]
         [Permission(ServiceKeeperPermissions.ServiceEdit)]
         [UnitOfWork(IsDisabled = true)]
-        public async Task<RetentionCleanupRunDto> RunRetentionCleanupAsync()
+        public async Task<RetentionCleanupRunDto> RunRetentionCleanupAsync(CancellationToken cancellationToken = default)
         {
-            var summary = await _retentionCleanupManager.RunCleanupAsync();
+            var summary = await _retentionCleanupManager.RunCleanupAsync(cancellationToken, failIfBusy: true);
             return MapRetentionRunDto(summary);
         }
 
@@ -368,11 +368,12 @@ namespace Yi.Abp.Application.Services
             }
 
             var isHealthConfigured = entity.HealthCheckType != HealthCheckTypeEnum.None;
+            var hasMatchingHealth = isHealthConfigured && snapshot != null && snapshot.HealthCheckType == entity.HealthCheckType;
             var effectiveAppHealthStatus = !isHealthConfigured
                 ? AppHealthProbeConsts.StatusNotConfigured
-                : (snapshot != null && snapshot.HealthCheckType == entity.HealthCheckType
-                    ? snapshot.AppHealthStatus
-                    : AppHealthProbeConsts.StatusNotConfigured);
+                : (hasMatchingHealth
+                    ? snapshot!.AppHealthStatus
+                    : AppHealthProbeConsts.StatusUnknown);
 
             return new ServiceMonitorSnapshotDto
             {
@@ -395,9 +396,9 @@ namespace Yi.Abp.Application.Services
                 MonitorHeartbeatTime = snapshot?.MonitorHeartbeatTime ?? engineHeartbeat,
                 HealthCheckType = entity.HealthCheckType,
                 AppHealthStatus = effectiveAppHealthStatus,
-                AppHealthLatencyMs = isHealthConfigured ? snapshot?.AppHealthLatencyMs : null,
-                AppHealthMessage = isHealthConfigured ? snapshot?.AppHealthMessage : null,
-                AppHealthCheckedAt = isHealthConfigured ? snapshot?.AppHealthCheckedAt : null
+                AppHealthLatencyMs = hasMatchingHealth ? snapshot!.AppHealthLatencyMs : null,
+                AppHealthMessage = hasMatchingHealth ? snapshot!.AppHealthMessage : null,
+                AppHealthCheckedAt = hasMatchingHealth ? snapshot!.AppHealthCheckedAt : null
             };
         }
     }

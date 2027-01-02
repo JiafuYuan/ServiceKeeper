@@ -1661,6 +1661,13 @@ namespace Yi.Abp.Domain.Managers
             Guid? operatorId,
             CancellationToken cancellationToken)
         {
+            if (service.DeployMode == ServiceDeployModeEnum.WebDirectory)
+            {
+                service.LastKnownStatus = ServiceStatusEnum.Unknown;
+                service.LastPid = null;
+                return;
+            }
+
             try
             {
                 var status = await _nssmExecutor.GetStatusAsync(service.ServiceName, cancellationToken);

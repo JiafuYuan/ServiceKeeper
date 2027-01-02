@@ -403,7 +403,8 @@ function openUpgradeDrawer(row: ManagedServiceItem) {
     preservePatterns: row.preservePatterns,
     autoRollbackOnFail: row.autoRollbackOnFail,
     stopTimeoutSeconds: row.stopTimeoutSeconds,
-    healthCheckSeconds: row.healthCheckSeconds
+    healthCheckSeconds: row.healthCheckSeconds,
+    healthCheckType: row.healthCheckType
   };
   upgradeDrawerVisible.value = true;
 }
@@ -414,7 +415,9 @@ function openRollbackDrawer(row: ManagedServiceItem) {
     serviceName: row.serviceName,
     deployMode: row.deployMode,
     displayName: row.displayName,
-    currentVersion: row.currentVersion
+    currentVersion: row.currentVersion,
+    healthCheckType: row.healthCheckType,
+    healthCheckSeconds: row.healthCheckSeconds
   };
   rollbackDrawerVisible.value = true;
 }

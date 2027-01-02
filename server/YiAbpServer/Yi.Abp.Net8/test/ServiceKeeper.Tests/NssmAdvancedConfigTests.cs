@@ -6,6 +6,7 @@ using Volo.Abp;
 using Volo.Abp.Data;
 using Volo.Abp.Domain.Entities;
 using Volo.Abp.Guids;
+using Volo.Abp.Uow;
 using Volo.Abp.Users;
 using Xunit;
 using Yi.Abp.Application.Contracts.Dtos.Keeper;
@@ -314,36 +315,247 @@ public class NssmAdvancedConfigTests : IDisposable
         Assert.Contains("重启", syncRes.Message);
     }
 
+    [Fact]
+    public void ManagedServiceAppService_AllControlActions_DisableOuterUnitOfWork()
+    {
+        var controlMethodNames = new[]
+        {
+            nameof(ManagedServiceAppService.InstallAsync),
+            nameof(ManagedServiceAppService.StartAsync),
+            nameof(ManagedServiceAppService.StopAsync),
+            nameof(ManagedServiceAppService.RestartAsync),
+            nameof(ManagedServiceAppService.UninstallAsync),
+            nameof(ManagedServiceAppService.SyncNssmConfigAsync),
+            nameof(ManagedServiceAppService.RefreshStatusAsync)
+        };
+
+        foreach (var methodName in controlMethodNames)
+        {
+            var method = typeof(ManagedServiceAppService).GetMethod(methodName);
+            Assert.NotNull(method);
+            var uowAttr = method!.GetCustomAttribute<UnitOfWorkAttribute>();
+            Assert.NotNull(uowAttr);
+            Assert.True(uowAttr!.IsDisabled, $"ManagedServiceAppService.{methodName} 必须标注 [UnitOfWork(IsDisabled = true)]");
+        }
+    }
+
+    [Fact]
+    public async Task ManagedServiceAppService_SyncNssmConfigAsync_RunsOutsideUow_AndRejectsWebDirectoryAndUninstalled()
+    {
+        var uowManager = new TrackingUnitOfWorkManager();
+        var nssm = new RecordingNssmExecutor
+        {
+            OnExternalCommand = () =>
+            {
+                // 断言执行外部 nssm.exe 进程期间绝不持有任何活动 UoW
+                Assert.Equal(0, uowManager.ActiveCount);
+            }
+        };
+        var options = Options.Create(new ServiceKeeperOptions());
+        var appService = new ManagedServiceAppService(
+            _serviceRepo,
+            nssm,
+            new SimpleGuidGenerator(),
+            new StubCurrentUser(),
+            options,
+            new PathGuard(options),
+            new ServiceMonitorStore(),
+            new NoOpAlertDispatcher(),
+            unitOfWorkManager: uowManager);
+
+        // 1. WebDirectory 模式禁止同步 NSSM 配置
+        var webSvc = await appService.CreateAsync(new ManagedServiceCreateUpdateInput
+        {
+            ServiceName = "WebNoSyncSvc",
+            DeployMode = ServiceDeployModeEnum.WebDirectory,
+            DisplayName = "Web No Sync",
+            WorkDirectory = _tempDir,
+            ExecutablePath = string.Empty
+        });
+        await Assert.ThrowsAsync<UserFriendlyException>(() => appService.SyncNssmConfigAsync(webSvc.Id));
+        Assert.Equal(0, nssm.ApplyConfigCalls);
+
+        // 2. 未安装 Windows 服务禁止同步 NSSM 配置
+        var winSvc = await appService.CreateAsync(new ManagedServiceCreateUpdateInput
+        {
+            ServiceName = "WinUowSyncSvc",
+            DeployMode = ServiceDeployModeEnum.WindowsService,
+            DisplayName = "Win UoW Sync",
+            WorkDirectory = _tempDir,
+            ExecutablePath = "App.exe"
+        });
+        await Assert.ThrowsAsync<UserFriendlyException>(() => appService.SyncNssmConfigAsync(winSvc.Id));
+        Assert.Equal(0, nssm.ApplyConfigCalls);
+
+        // 3. 已安装服务同步 NSSM 配置：短非事务 UoW 读取 -> 释放后调 NSSM -> 短非事务 UoW 定向列更新
+        await _db.Updateable<ManagedServiceEntity>()
+            .SetColumns(x => x.LastKnownStatus == ServiceStatusEnum.Stopped)
+            .SetColumns(x => x.LastPid == 9527)
+            .Where(x => x.Id == winSvc.Id)
+            .ExecuteCommandAsync();
+
+        uowManager.Reset();
+        var syncRes = await appService.SyncNssmConfigAsync(winSvc.Id);
+        Assert.True(syncRes.IsSuccess);
+        Assert.Equal(1, nssm.ApplyConfigCalls);
+        Assert.Equal(0, uowManager.ActiveCount);
+        Assert.Equal(2, uowManager.RecordedOptions.Count);
+        Assert.All(uowManager.RecordedOptions, opt => Assert.False(opt.IsTransactional));
+
+        var reloaded = await _serviceRepo.GetFirstAsync(x => x.Id == winSvc.Id);
+        Assert.NotNull(reloaded);
+        Assert.Equal(ServiceStatusEnum.Running, reloaded!.LastKnownStatus);
+        Assert.Equal(9527, reloaded.LastPid);
+        Assert.NotNull(reloaded.LastCheckTime);
+    }
+
     private sealed class RecordingNssmExecutor : INssmExecutor
     {
         public int ApplyConfigCalls { get; private set; }
+
+        public Action? OnExternalCommand { get; set; }
 
         public Task<NssmDetectResult> DetectNssmAsync(CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmDetectResult { IsAvailable = true });
 
         public Task<NssmCommandResult> InstallAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        {
+            OnExternalCommand?.Invoke();
+            return Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        }
 
         public Task<NssmCommandResult> ApplyRuntimeConfigAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
         {
+            OnExternalCommand?.Invoke();
             ApplyConfigCalls++;
             return Task.FromResult(new NssmCommandResult { IsSuccess = true });
         }
 
         public Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        {
+            OnExternalCommand?.Invoke();
+            return Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        }
 
         public Task<NssmCommandResult> StopAsync(string serviceName, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        {
+            OnExternalCommand?.Invoke();
+            return Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        }
 
         public Task<NssmCommandResult> RestartAsync(string serviceName, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        {
+            OnExternalCommand?.Invoke();
+            return Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        }
 
         public Task<NssmCommandResult> RemoveAsync(string serviceName, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        {
+            OnExternalCommand?.Invoke();
+            return Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        }
 
         public Task<NssmStatusResult> GetStatusAsync(string serviceName, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmStatusResult { Status = ServiceStatusEnum.Running });
+        {
+            OnExternalCommand?.Invoke();
+            return Task.FromResult(new NssmStatusResult { Status = ServiceStatusEnum.Running });
+        }
+    }
+
+    private sealed class TrackingUnitOfWorkManager : IUnitOfWorkManager
+    {
+        public IUnitOfWork? Current { get; private set; }
+
+        public int ActiveCount { get; private set; }
+
+        public List<AbpUnitOfWorkOptions> RecordedOptions { get; } = new();
+
+        public void Reset()
+        {
+            RecordedOptions.Clear();
+            ActiveCount = 0;
+        }
+
+        public IUnitOfWork Begin(AbpUnitOfWorkOptions options, bool requiresNew = false)
+        {
+            RecordedOptions.Add(options);
+            ActiveCount++;
+            var uow = new TrackingUnitOfWork(options, () =>
+            {
+                ActiveCount--;
+                Current = null;
+            });
+            Current = uow;
+            return uow;
+        }
+
+        public IUnitOfWork Reserve(string reservationName, bool requiresNew = false)
+            => Begin(new AbpUnitOfWorkOptions { IsTransactional = false }, requiresNew);
+
+        public void BeginReserved(string reservationName, AbpUnitOfWorkOptions options) { }
+
+        public bool TryBeginReserved(string reservationName, AbpUnitOfWorkOptions options) => true;
+
+        private sealed class TrackingUnitOfWork : IUnitOfWork
+        {
+            private readonly Action _onDispose;
+            private bool _disposed;
+
+            public TrackingUnitOfWork(AbpUnitOfWorkOptions options, Action onDispose)
+            {
+                Options = options;
+                _onDispose = onDispose;
+            }
+
+            public Guid Id { get; } = Guid.NewGuid();
+            public IAbpUnitOfWorkOptions Options { get; }
+            public IUnitOfWork? Outer => null;
+            public bool IsReserved => false;
+            public bool IsDisposed => _disposed;
+            public bool IsCompleted { get; private set; }
+            public string? ReservationName => null;
+            public IServiceProvider ServiceProvider => throw new NotSupportedException();
+            public Dictionary<string, object> Items { get; } = new();
+
+            public event EventHandler<UnitOfWorkFailedEventArgs>? Failed
+            {
+                add { }
+                remove { }
+            }
+
+            public event EventHandler<UnitOfWorkEventArgs>? Disposed
+            {
+                add { }
+                remove { }
+            }
+
+            public void SetOuter(IUnitOfWork? outer) { }
+            public void Initialize(AbpUnitOfWorkOptions options) { }
+            public void Reserve(string reservationName) { }
+            public Task SaveChangesAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+            public Task CompleteAsync(CancellationToken cancellationToken = default)
+            {
+                IsCompleted = true;
+                return Task.CompletedTask;
+            }
+            public Task RollbackAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+            public void OnCompleted(Func<Task> handler) { }
+            public void AddOrReplaceLocalEvent(UnitOfWorkEventRecord eventRecord, Predicate<UnitOfWorkEventRecord>? replacementSelector = null) { }
+            public void AddOrReplaceDistributedEvent(UnitOfWorkEventRecord eventRecord, Predicate<UnitOfWorkEventRecord>? replacementSelector = null) { }
+            public IDatabaseApi? FindDatabaseApi(string key) => null;
+            public void AddDatabaseApi(string key, IDatabaseApi api) { }
+            public IDatabaseApi GetOrAddDatabaseApi(string key, Func<IDatabaseApi> factory) => factory();
+            public ITransactionApi? FindTransactionApi(string key) => null;
+            public void AddTransactionApi(string key, ITransactionApi api) { }
+            public ITransactionApi GetOrAddTransactionApi(string key, Func<ITransactionApi> factory) => factory();
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _onDispose();
+            }
+        }
     }
 
     private sealed class SimpleGuidGenerator : IGuidGenerator

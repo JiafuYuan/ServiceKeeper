@@ -363,6 +363,133 @@ public class UpgradeAppHealthIntegrationTests : IDisposable
         Assert.Equal("v1-solid", await File.ReadAllTextAsync(Path.Combine(workDir, "app.dll")));
     }
 
+    [Fact]
+    public async Task WebDirectoryUpgrade_HttpProbeFailsWithAutoRollbackDisabled_NeverCallsNssmAndKeepsStatusUnknown()
+    {
+        var workDir = CreateWorkDir("web-fail-norb", new Dictionary<string, string>
+        {
+            ["index.html"] = "<h1>v1</h1>"
+        });
+        var zipPath = CreateZip("web-fail-norb-v2.zip", new Dictionary<string, string>
+        {
+            ["index.html"] = "<h1>v2-bad</h1>"
+        });
+
+        var svc = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "WebNoRbFailSvc",
+            DisplayName = "Web No Rollback Fail",
+            DeployMode = ServiceDeployModeEnum.WebDirectory,
+            WorkDirectory = workDir,
+            ExecutablePath = string.Empty,
+            StdoutLogPath = Path.Combine(workDir, "logs", "stdout.log"),
+            StderrLogPath = Path.Combine(workDir, "logs", "stderr.log"),
+            CurrentVersion = "1.0.0",
+            HealthCheckSeconds = 1,
+            AutoRollbackOnFail = false,
+            HealthCheckType = HealthCheckTypeEnum.Http,
+            HealthCheckUrl = "http://127.0.0.1:19011/index.html",
+            HealthCheckTimeoutSeconds = 2,
+            LastKnownStatus = ServiceStatusEnum.Unknown,
+            LastPid = null
+        };
+        await _serviceRepo.InsertAsync(svc);
+
+        var probe = new DelegateAppHealthProbe((_, _) => Task.FromResult(new AppHealthProbeResult
+        {
+            Enabled = true,
+            IsHealthy = false,
+            LatencyMs = 5,
+            StatusCode = 502,
+            Message = "HTTP 502 Bad Gateway",
+            CheckedAt = DateTime.Now
+        }));
+
+        var nssm = new FakeNssmExecutor { StatusToReturn = ServiceStatusEnum.NotInstalled };
+        var manager = BuildUpgradeManager(nssm, probe);
+
+        var log = await manager.UpgradeAsync(new UpgradeExecutionRequest
+        {
+            Service = svc,
+            PackageZipPath = zipPath,
+            TargetVersion = "2.0.0"
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Failed, log.Status);
+        Assert.False(log.AutoRolledBack);
+        Assert.Equal(0, nssm.GetStatusCalls);
+        Assert.Equal(0, nssm.StartCalls);
+        Assert.Equal(0, nssm.StopCalls);
+
+        var reloaded = await _serviceRepo.GetFirstAsync(x => x.Id == svc.Id);
+        Assert.NotNull(reloaded);
+        Assert.Equal(ServiceStatusEnum.Unknown, reloaded!.LastKnownStatus);
+        Assert.Null(reloaded.LastPid);
+    }
+
+    [Fact]
+    public async Task WebDirectoryRollback_HttpProbeFails_NeverCallsNssmAndKeepsStatusUnknown()
+    {
+        var workDir = CreateWorkDir("web-rb-fail", new Dictionary<string, string>
+        {
+            ["index.html"] = "<h1>v1-backup</h1>"
+        });
+
+        var svc = new ManagedServiceEntity(Guid.NewGuid())
+        {
+            ServiceName = "WebRbFailSvc",
+            DisplayName = "Web Rollback Fail",
+            DeployMode = ServiceDeployModeEnum.WebDirectory,
+            WorkDirectory = workDir,
+            ExecutablePath = string.Empty,
+            StdoutLogPath = Path.Combine(workDir, "logs", "stdout.log"),
+            StderrLogPath = Path.Combine(workDir, "logs", "stderr.log"),
+            CurrentVersion = "1.0.0",
+            HealthCheckSeconds = 1,
+            AutoRollbackOnFail = true,
+            HealthCheckType = HealthCheckTypeEnum.Http,
+            HealthCheckUrl = "http://127.0.0.1:19012/index.html",
+            HealthCheckTimeoutSeconds = 2,
+            LastKnownStatus = ServiceStatusEnum.Unknown,
+            LastPid = null
+        };
+        await _serviceRepo.InsertAsync(svc);
+
+        var pathGuard = new PathGuard(Options.Create(_options));
+        var backupMgr = new ServiceBackupManager(pathGuard, _options, NullLogger<ServiceBackupManager>.Instance);
+        var backupInfo = await backupMgr.CreateBackupAsync(svc);
+
+        var probe = new DelegateAppHealthProbe((_, _) => Task.FromResult(new AppHealthProbeResult
+        {
+            Enabled = true,
+            IsHealthy = false,
+            LatencyMs = 6,
+            StatusCode = 503,
+            Message = "HTTP 503 Service Unavailable",
+            CheckedAt = DateTime.Now
+        }));
+
+        var nssm = new FakeNssmExecutor { StatusToReturn = ServiceStatusEnum.NotInstalled };
+        var manager = BuildUpgradeManager(nssm, probe);
+
+        var log = await manager.RollbackAsync(new RollbackExecutionRequest
+        {
+            Service = svc,
+            BackupId = backupInfo.BackupId,
+            RestorePreservedFiles = false
+        });
+
+        Assert.Equal(UpgradeStatusEnum.Failed, log.Status);
+        Assert.Equal(0, nssm.GetStatusCalls);
+        Assert.Equal(0, nssm.StartCalls);
+        Assert.Equal(0, nssm.StopCalls);
+
+        var reloaded = await _serviceRepo.GetFirstAsync(x => x.Id == svc.Id);
+        Assert.NotNull(reloaded);
+        Assert.Equal(ServiceStatusEnum.Unknown, reloaded!.LastKnownStatus);
+        Assert.Null(reloaded.LastPid);
+    }
+
     private ServiceUpgradeManager BuildUpgradeManager(FakeNssmExecutor nssm, IAppHealthProbe probe)
     {
         var opts = Options.Create(_options);
@@ -431,8 +558,10 @@ public class UpgradeAppHealthIntegrationTests : IDisposable
     private sealed class FakeNssmExecutor : INssmExecutor
     {
         private ServiceStatusEnum _status = ServiceStatusEnum.Running;
+        public ServiceStatusEnum? StatusToReturn { get; set; }
         public int StartCalls { get; private set; }
         public int StopCalls { get; private set; }
+        public int GetStatusCalls { get; private set; }
 
         public Task<NssmDetectResult> DetectNssmAsync(CancellationToken cancellationToken = default)
             => Task.FromResult(new NssmDetectResult { IsAvailable = true });
@@ -464,7 +593,10 @@ public class UpgradeAppHealthIntegrationTests : IDisposable
             => Task.FromResult(new NssmCommandResult { IsSuccess = true });
 
         public Task<NssmStatusResult> GetStatusAsync(string serviceName, CancellationToken cancellationToken = default)
-            => Task.FromResult(new NssmStatusResult { Status = _status });
+        {
+            GetStatusCalls++;
+            return Task.FromResult(new NssmStatusResult { Status = StatusToReturn ?? _status });
+        }
     }
 
     private sealed class FakeProcessInspector : IServiceProcessInspector

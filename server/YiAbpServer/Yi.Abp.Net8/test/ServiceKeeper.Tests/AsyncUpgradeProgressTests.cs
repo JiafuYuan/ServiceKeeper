@@ -730,6 +730,84 @@ public class AsyncUpgradeProgressTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task GetLogProgressAsync_WebDirectoryWithHttpHealthCheck_ReturnsHealthCheckTypeAndRealtimeRemainingSeconds()
+    {
+        var webWithHttp = await SeedServiceAsync("WebHttpProgressSvc", healthCheckSeconds: 12, deployMode: ServiceDeployModeEnum.WebDirectory);
+        webWithHttp.HealthCheckType = HealthCheckTypeEnum.Http;
+        webWithHttp.HealthCheckUrl = "http://127.0.0.1:18080/health";
+        await _serviceRepo.UpdateAsync(webWithHttp);
+
+        var webWithoutProbe = await SeedServiceAsync("WebNoneProgressSvc", healthCheckSeconds: 12, deployMode: ServiceDeployModeEnum.WebDirectory);
+        webWithoutProbe.HealthCheckType = HealthCheckTypeEnum.None;
+        await _serviceRepo.UpdateAsync(webWithoutProbe);
+
+        var healthStartedAt = DateTime.Now.AddSeconds(-2);
+        var httpLog = new ServiceUpgradeLogEntity(Guid.NewGuid())
+        {
+            ServiceId = webWithHttp.Id,
+            ServiceName = webWithHttp.ServiceName,
+            OperationType = UpgradeOperationTypeEnum.Upgrade,
+            Status = UpgradeStatusEnum.HealthChecking,
+            StartedAt = DateTime.Now.AddSeconds(-5),
+            CreationTime = DateTime.Now.AddSeconds(-5),
+            StepsLogJson = System.Text.Json.JsonSerializer.Serialize(new[]
+            {
+                new
+                {
+                    StepName = "目录文件部署",
+                    Stage = nameof(UpgradeStatusEnum.Deploying),
+                    StartedAt = DateTime.Now.AddSeconds(-4),
+                    FinishedAt = (DateTime?)DateTime.Now.AddSeconds(-3),
+                    IsSuccess = true,
+                    Message = "部署完成"
+                },
+                new
+                {
+                    StepName = "应用级健康观察",
+                    Stage = nameof(UpgradeStatusEnum.HealthChecking),
+                    StartedAt = healthStartedAt,
+                    FinishedAt = (DateTime?)null,
+                    IsSuccess = false,
+                    Message = "正在执行 HTTP 探活"
+                }
+            }),
+            SkippedFilesJson = "[]"
+        };
+        await _upgradeLogRepo.InsertAsync(httpLog);
+
+        var noneLog = new ServiceUpgradeLogEntity(Guid.NewGuid())
+        {
+            ServiceId = webWithoutProbe.Id,
+            ServiceName = webWithoutProbe.ServiceName,
+            OperationType = UpgradeOperationTypeEnum.Upgrade,
+            Status = UpgradeStatusEnum.Deploying,
+            StartedAt = DateTime.Now.AddSeconds(-2),
+            CreationTime = DateTime.Now.AddSeconds(-2),
+            StepsLogJson = "[]",
+            SkippedFilesJson = "[]"
+        };
+        await _upgradeLogRepo.InsertAsync(noneLog);
+
+        var (appService, _, _, _) = BuildHarness();
+
+        // 1. WebDirectory + Http 探活：返回 HealthCheckType=Http、HealthCheckSeconds=12 与实时倒计时剩余秒数
+        var httpProgress = await appService.GetLogProgressAsync(httpLog.Id);
+        Assert.Equal(ServiceDeployModeEnum.WebDirectory, httpProgress.DeployMode);
+        Assert.Equal(HealthCheckTypeEnum.Http, httpProgress.HealthCheckType);
+        Assert.Equal(12, httpProgress.HealthCheckSeconds);
+        Assert.NotNull(httpProgress.HealthCheckRemainingSeconds);
+        Assert.InRange(httpProgress.HealthCheckRemainingSeconds!.Value, 1, 12);
+        Assert.False(httpProgress.IsTerminal);
+
+        // 2. WebDirectory + None 探活：HealthCheckSeconds 置 0、剩余秒数为 null
+        var noneProgress = await appService.GetLogProgressAsync(noneLog.Id);
+        Assert.Equal(ServiceDeployModeEnum.WebDirectory, noneProgress.DeployMode);
+        Assert.Equal(HealthCheckTypeEnum.None, noneProgress.HealthCheckType);
+        Assert.Equal(0, noneProgress.HealthCheckSeconds);
+        Assert.Null(noneProgress.HealthCheckRemainingSeconds);
+    }
+
     private static async Task WriteZipFileAsync(string path, params (string Name, string Content)[] files)
     {
         await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);

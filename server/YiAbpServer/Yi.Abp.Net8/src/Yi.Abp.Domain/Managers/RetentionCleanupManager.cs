@@ -73,7 +73,9 @@ namespace Yi.Abp.Domain.Managers
     /// </summary>
     public interface IRetentionCleanupManager
     {
-        Task<RetentionCleanupSummary> RunCleanupAsync(CancellationToken cancellationToken = default);
+        Task<RetentionCleanupSummary> RunCleanupAsync(
+            CancellationToken cancellationToken = default,
+            bool failIfBusy = false);
 
         RetentionCleanupSummary? GetLastSummary();
 
@@ -142,9 +144,23 @@ namespace Yi.Abp.Domain.Managers
             }
         }
 
-        public async Task<RetentionCleanupSummary> RunCleanupAsync(CancellationToken cancellationToken = default)
+        public async Task<RetentionCleanupSummary> RunCleanupAsync(
+            CancellationToken cancellationToken = default,
+            bool failIfBusy = false)
         {
-            await _cleanupLock.WaitAsync(cancellationToken);
+            if (failIfBusy)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_cleanupLock.Wait(0))
+                {
+                    throw new UserFriendlyException("轮转清理正在执行中，请稍后重试。");
+                }
+            }
+            else
+            {
+                await _cleanupLock.WaitAsync(cancellationToken);
+            }
+
             var sw = Stopwatch.StartNew();
             var now = _clock();
             try

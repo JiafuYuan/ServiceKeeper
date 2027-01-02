@@ -111,7 +111,9 @@ namespace Yi.Abp.Domain.Managers
                         }
                         else
                         {
-                            var preserveHealth = service.HealthCheckType != HealthCheckTypeEnum.None && existingWeb != null;
+                            var preserveHealth = service.HealthCheckType != HealthCheckTypeEnum.None &&
+                                                 existingWeb != null &&
+                                                 existingWeb.HealthCheckType == service.HealthCheckType;
                             var passiveWebSnapshot = new ServiceMonitorSnapshot
                             {
                                 ServiceId = service.Id,
@@ -132,7 +134,9 @@ namespace Yi.Abp.Domain.Managers
                                 HealthCheckType = service.HealthCheckType,
                                 AppHealthStatus = preserveHealth
                                     ? existingWeb!.AppHealthStatus
-                                    : AppHealthProbeConsts.StatusNotConfigured,
+                                    : (service.HealthCheckType == HealthCheckTypeEnum.None
+                                        ? AppHealthProbeConsts.StatusNotConfigured
+                                        : AppHealthProbeConsts.StatusUnknown),
                                 AppHealthLatencyMs = preserveHealth ? existingWeb!.AppHealthLatencyMs : null,
                                 AppHealthMessage = preserveHealth ? existingWeb!.AppHealthMessage : null,
                                 AppHealthCheckedAt = preserveHealth ? existingWeb!.AppHealthCheckedAt : null
@@ -146,7 +150,9 @@ namespace Yi.Abp.Domain.Managers
                     if (!service.MonitorEnabled)
                     {
                         var existingDisabled = _store.GetSnapshot(service.Id);
-                        var preserveHealth = service.HealthCheckType != HealthCheckTypeEnum.None && existingDisabled != null;
+                        var preserveHealth = service.HealthCheckType != HealthCheckTypeEnum.None &&
+                                             existingDisabled != null &&
+                                             existingDisabled.HealthCheckType == service.HealthCheckType;
                         var passiveSnapshot = new ServiceMonitorSnapshot
                         {
                             ServiceId = service.Id,
@@ -167,7 +173,9 @@ namespace Yi.Abp.Domain.Managers
                             HealthCheckType = service.HealthCheckType,
                             AppHealthStatus = preserveHealth
                                 ? existingDisabled!.AppHealthStatus
-                                : AppHealthProbeConsts.StatusNotConfigured,
+                                : (service.HealthCheckType == HealthCheckTypeEnum.None
+                                    ? AppHealthProbeConsts.StatusNotConfigured
+                                    : AppHealthProbeConsts.StatusUnknown),
                             AppHealthLatencyMs = preserveHealth ? existingDisabled!.AppHealthLatencyMs : null,
                             AppHealthMessage = preserveHealth ? existingDisabled!.AppHealthMessage : null,
                             AppHealthCheckedAt = preserveHealth ? existingDisabled!.AppHealthCheckedAt : null

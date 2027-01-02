@@ -360,9 +360,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/install")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> InstallAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             var cmdResult = await _nssmExecutor.InstallAsync(entity);
             return await FinalizeControlActionAsync(entity, "Install", cmdResult, updateStartTime: false);
@@ -370,9 +371,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/start")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> StartAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             var cmdResult = await _nssmExecutor.StartAsync(entity.ServiceName);
             return await FinalizeControlActionAsync(entity, "Start", cmdResult, updateStartTime: cmdResult.IsSuccess);
@@ -380,9 +382,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/stop")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> StopAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
             var cmdResult = await _nssmExecutor.StopAsync(entity.ServiceName);
@@ -391,9 +394,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/restart")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> RestartAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
 
@@ -417,9 +421,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/uninstall")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> UninstallAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             _monitorStore.MarkExpectedTransition(entity.Id, ResolveExpectedMaintenanceWindow(entity));
             var cmdResult = await _nssmExecutor.RemoveAsync(entity.ServiceName);
@@ -428,9 +433,10 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/sync-nssm-config")]
         [Permission(ServiceKeeperPermissions.ServiceControl)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ServiceControlResultDto> SyncNssmConfigAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             EnsureWindowsServiceMode(entity);
             if (!IsInstalledStatus(entity.LastKnownStatus))
             {
@@ -449,18 +455,29 @@ namespace Yi.Abp.Application.Services
 
         [HttpPost("{id:guid}/refresh-status")]
         [Permission(ServiceKeeperPermissions.ServiceList)]
+        [UnitOfWork(IsDisabled = true)]
         public async Task<ManagedServiceDto> RefreshStatusAsync([FromRoute] Guid id)
         {
-            var entity = await GetRequiredEntityAsync(id);
+            var entity = await GetRequiredEntityInShortUowAsync(id);
             if (entity.DeployMode == ServiceDeployModeEnum.WebDirectory)
             {
                 return MapToDto(entity);
             }
 
             var statusResult = await _nssmExecutor.GetStatusAsync(entity.ServiceName);
-            entity.LastKnownStatus = statusResult.Status;
-            entity.LastCheckTime = DateTime.Now;
-            await _repository.UpdateAsync(entity);
+            var checkTime = DateTime.Now;
+            var isActiveState = statusResult.Status is ServiceStatusEnum.Running
+                or ServiceStatusEnum.Starting
+                or ServiceStatusEnum.Stopping
+                or ServiceStatusEnum.Paused;
+            var effectivePid = isActiveState ? entity.LastPid : null;
+
+            await UpdateServiceControlStatusInShortUowAsync(
+                entity,
+                statusResult.Status,
+                effectivePid,
+                checkTime,
+                startTime: null);
             return MapToDto(entity);
         }
 
@@ -798,6 +815,77 @@ namespace Yi.Abp.Application.Services
             return entity;
         }
 
+        private async Task<ManagedServiceEntity> GetRequiredEntityInShortUowAsync(Guid id)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                return await GetRequiredEntityAsync(id);
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            var db = await _repository.GetDbContextAsync();
+            var entity = await db.Queryable<ManagedServiceEntity>()
+                .Where(x => x.Id == id && !x.IsDeleted)
+                .FirstAsync();
+            await uow.CompleteAsync(CancellationToken.None);
+
+            if (entity == null)
+            {
+                throw new UserFriendlyException("未找到指定的托管服务记录。");
+            }
+
+            return entity;
+        }
+
+        private async Task UpdateServiceControlStatusInShortUowAsync(
+            ManagedServiceEntity entity,
+            ServiceStatusEnum status,
+            int? lastPid,
+            DateTime checkTime,
+            DateTime? startTime)
+        {
+            entity.LastKnownStatus = status;
+            entity.LastPid = lastPid;
+            entity.LastCheckTime = checkTime;
+            if (startTime.HasValue)
+            {
+                entity.LastStartTime = startTime.Value;
+            }
+
+            async Task ExecuteUpdateAsync()
+            {
+                var db = await _repository.GetDbContextAsync();
+                var update = db.Updateable<ManagedServiceEntity>()
+                    .SetColumns(x => x.LastKnownStatus == status)
+                    .SetColumns(x => x.LastPid == lastPid)
+                    .SetColumns(x => x.LastCheckTime == checkTime);
+
+                if (startTime.HasValue)
+                {
+                    var effectiveStartTime = startTime.Value;
+                    update = update.SetColumns(x => x.LastStartTime == effectiveStartTime);
+                }
+
+                await update
+                    .Where(x => x.Id == entity.Id && !x.IsDeleted)
+                    .ExecuteCommandAsync();
+            }
+
+            if (_unitOfWorkManager == null)
+            {
+                await ExecuteUpdateAsync();
+                return;
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            await ExecuteUpdateAsync();
+            await uow.CompleteAsync(CancellationToken.None);
+        }
+
         private async Task<ServiceControlResultDto> FinalizeControlActionAsync(
             ManagedServiceEntity entity,
             string action,
@@ -805,14 +893,22 @@ namespace Yi.Abp.Application.Services
             bool updateStartTime)
         {
             var statusResult = await _nssmExecutor.GetStatusAsync(entity.ServiceName);
-            entity.LastKnownStatus = statusResult.Status;
-            entity.LastCheckTime = DateTime.Now;
-            if (updateStartTime)
-            {
-                entity.LastStartTime = DateTime.Now;
-            }
+            var checkTime = DateTime.Now;
+            DateTime? startTime = updateStartTime ? checkTime : null;
+            var isActiveState = statusResult.Status is ServiceStatusEnum.Running
+                or ServiceStatusEnum.Starting
+                or ServiceStatusEnum.Stopping
+                or ServiceStatusEnum.Paused;
+            var effectivePid = isActiveState && !string.Equals(action, "Restart", StringComparison.OrdinalIgnoreCase)
+                ? entity.LastPid
+                : null;
 
-            await _repository.UpdateAsync(entity);
+            await UpdateServiceControlStatusInShortUowAsync(
+                entity,
+                statusResult.Status,
+                effectivePid,
+                checkTime,
+                startTime);
 
             var msg = cmdResult.IsSuccess
                 ? $"{action} 执行成功，当前状态：{statusResult.Status}"

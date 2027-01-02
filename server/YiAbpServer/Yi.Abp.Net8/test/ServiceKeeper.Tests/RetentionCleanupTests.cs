@@ -5,9 +5,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using SqlSugar;
+using Volo.Abp;
 using Volo.Abp.Data;
 using Volo.Abp.Domain.Entities;
 using Xunit;
+using Yi.Abp.Application.Services;
 using Yi.Abp.Domain.Entities;
 using Yi.Abp.Domain.Managers;
 using Yi.Abp.Domain.Shared.Enums;
@@ -370,6 +372,81 @@ public class RetentionCleanupTests : IDisposable
         Assert.Equal(1, cached.DeletedNotificationRecordCount);
     }
 
+    [Fact]
+    public async Task RunRetentionCleanupAsync_ConcurrentManualTrigger_ThrowsImmediatelyWithoutQueueing_AndAllowsRetryAfterFinish()
+    {
+        var now = new DateTime(2026, 6, 15, 12, 0, 0);
+        var options = new ServiceKeeperOptions
+        {
+            BackupsRootDir = _backupsRoot,
+            Retention = new RetentionOptions
+            {
+                Enabled = true,
+                MaxBackupsPerService = 5,
+                MinBackupsToKeep = 1,
+                BackupRetentionDays = 30,
+                UpgradeLogRetentionDays = 0,
+                NotificationRecordRetentionDays = 0
+            }
+        };
+
+        var enteredFirstCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var sp = BuildServiceProvider();
+        var gatingScopeFactory = new GatingServiceScopeFactory(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            onCreateFirstScope: () =>
+            {
+                enteredFirstCleanup.TrySetResult();
+                releaseFirstCleanup.Task.GetAwaiter().GetResult();
+            });
+
+        var manager = new RetentionCleanupManager(
+            gatingScopeFactory,
+            new ServiceUpgradeLockRegistry(),
+            new PathGuard(Options.Create(options)),
+            options,
+            NullLogger<RetentionCleanupManager>.Instance,
+            clock: () => now);
+
+        var monitorAppService = new ServiceMonitorAppService(
+            _serviceRepo,
+            new ServiceMonitorStore(),
+            new NoOpMonitorPoller(),
+            new ServiceLogReader(new PathGuard(Options.Create(options))),
+            new NoOpNssmExecutor(),
+            new NoOpAppHealthProbe(),
+            manager);
+
+        // 1. 预取消令牌应立即抛出 OperationCanceledException
+        using var preCancelled = new CancellationTokenSource();
+        preCancelled.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            monitorAppService.RunRetentionCleanupAsync(preCancelled.Token));
+
+        // 2. 启动首个清理任务并等待其占用清理锁
+        var firstRunTask = Task.Run(() => manager.RunCleanupAsync(CancellationToken.None));
+        await enteredFirstCleanup.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 3. 并发手动触发必须立即抛出 UserFriendlyException（不排队阻塞）
+        var sw = Stopwatch.StartNew();
+        var busyEx = await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            monitorAppService.RunRetentionCleanupAsync(CancellationToken.None));
+        sw.Stop();
+        Assert.Contains("轮转清理正在执行中", busyEx.Message);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"并发手动触发不应排队等待，实际耗时：{sw.ElapsedMilliseconds}ms");
+
+        // 4. 放行首个清理任务并等待完成
+        releaseFirstCleanup.TrySetResult();
+        var firstSummary = await firstRunTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(firstSummary.IsSuccess);
+
+        // 5. 完成后再次手动触发应正常成功
+        var secondRun = await monitorAppService.RunRetentionCleanupAsync(CancellationToken.None);
+        Assert.True(secondRun.IsSuccess);
+    }
+
     private ServiceProvider BuildServiceProvider()
     {
         var services = new ServiceCollection();
@@ -466,5 +543,60 @@ public class RetentionCleanupTests : IDisposable
         private readonly ISqlSugarDbContext _dbContext;
         public SimpleDbContextProvider(ISqlSugarDbContext dbContext) => _dbContext = dbContext;
         public Task<ISqlSugarDbContext> GetDbContextAsync() => Task.FromResult(_dbContext);
+    }
+
+    private sealed class GatingServiceScopeFactory : IServiceScopeFactory
+    {
+        private readonly IServiceScopeFactory _inner;
+        private readonly Action _onCreateFirstScope;
+        private int _calls;
+
+        public GatingServiceScopeFactory(IServiceScopeFactory inner, Action onCreateFirstScope)
+        {
+            _inner = inner;
+            _onCreateFirstScope = onCreateFirstScope;
+        }
+
+        public IServiceScope CreateScope()
+        {
+            if (Interlocked.Increment(ref _calls) == 1)
+            {
+                _onCreateFirstScope();
+            }
+
+            return _inner.CreateScope();
+        }
+    }
+
+    private sealed class NoOpMonitorPoller : IServiceMonitorPoller
+    {
+        public Task<IReadOnlyList<ServiceMonitorSnapshot>> PollAllAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<ServiceMonitorSnapshot>>(Array.Empty<ServiceMonitorSnapshot>());
+    }
+
+    private sealed class NoOpAppHealthProbe : IAppHealthProbe
+    {
+        public Task<AppHealthProbeResult> ProbeAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
+            => Task.FromResult(new AppHealthProbeResult { Enabled = false, IsHealthy = true });
+    }
+
+    private sealed class NoOpNssmExecutor : INssmExecutor
+    {
+        public Task<NssmDetectResult> DetectNssmAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmDetectResult { IsAvailable = true });
+        public Task<NssmCommandResult> InstallAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        public Task<NssmCommandResult> ApplyRuntimeConfigAsync(ManagedServiceEntity service, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        public Task<NssmCommandResult> StartAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        public Task<NssmCommandResult> StopAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        public Task<NssmCommandResult> RestartAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        public Task<NssmCommandResult> RemoveAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmCommandResult { IsSuccess = true });
+        public Task<NssmStatusResult> GetStatusAsync(string serviceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(new NssmStatusResult { Status = ServiceStatusEnum.Running });
     }
 }

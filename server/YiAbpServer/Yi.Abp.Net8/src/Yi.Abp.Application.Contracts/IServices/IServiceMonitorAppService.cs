@@ -24,6 +24,6 @@ namespace Yi.Abp.Application.Contracts.IServices
 
         Task<RetentionSummaryDto> GetRetentionSummaryAsync();
 
-        Task<RetentionCleanupRunDto> RunRetentionCleanupAsync();
+        Task<RetentionCleanupRunDto> RunRetentionCleanupAsync(CancellationToken cancellationToken = default);
     }
 }

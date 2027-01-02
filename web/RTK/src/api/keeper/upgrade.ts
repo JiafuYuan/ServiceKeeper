@@ -1,5 +1,9 @@
 import { http } from "@/utils/http";
-import type { PagedResponse, ServiceDeployMode } from "@/api/keeper/service";
+import type {
+  HealthCheckType,
+  PagedResponse,
+  ServiceDeployMode
+} from "@/api/keeper/service";
 
 export type UpgradeStatus =
   | "Pending"
@@ -120,6 +124,7 @@ export interface UpgradeProgressInfo {
   serviceId: string;
   serviceName: string;
   deployMode?: ServiceDeployMode;
+  healthCheckType?: HealthCheckType;
   operationType: UpgradeOperationType;
   status: UpgradeStatus;
   isTerminal: boolean;
@@ -164,18 +169,41 @@ export interface UpgradeStageDefinition {
   title: string;
 }
 
-/** 按托管模式（WindowsService / WebDirectory）与操作类型（Upgrade / Rollback）返回实际执行的阶段列表 */
+function hasHealthCheckingStage(
+  deployMode?: ServiceDeployMode | null,
+  healthCheckType?: HealthCheckType | null,
+  steps?: Pick<UpgradeStepItem, "stage">[] | null
+): boolean {
+  if (deployMode !== "WebDirectory") return true;
+  if (healthCheckType && healthCheckType !== "None") return true;
+  return Boolean(
+    steps?.some(step => (step.stage || "").toLowerCase() === "healthchecking")
+  );
+}
+
+/** 按托管模式（WindowsService / WebDirectory）、应用探活配置与操作类型（Upgrade / Rollback）返回实际执行的阶段列表 */
 export function getUpgradeStageDefinitions(
   deployMode?: ServiceDeployMode | null,
-  operationType: UpgradeOperationType = "Upgrade"
+  operationType: UpgradeOperationType = "Upgrade",
+  healthCheckType?: HealthCheckType | null,
+  steps?: Pick<UpgradeStepItem, "stage">[] | null
 ): UpgradeStageDefinition[] {
   const isWebDirectory = deployMode === "WebDirectory";
+  const includeHealthCheck = hasHealthCheckingStage(
+    deployMode,
+    healthCheckType,
+    steps
+  );
   if (operationType === "Rollback") {
     if (isWebDirectory) {
-      return [
+      const stages: UpgradeStageDefinition[] = [
         { key: "Pending", title: "校验备份" },
         { key: "Deploying", title: "还原文件" }
       ];
+      if (includeHealthCheck) {
+        stages.push({ key: "HealthChecking", title: "健康观察" });
+      }
+      return stages;
     }
     return [
       { key: "Pending", title: "校验备份" },
@@ -187,11 +215,15 @@ export function getUpgradeStageDefinitions(
   }
 
   if (isWebDirectory) {
-    return [
+    const stages: UpgradeStageDefinition[] = [
       { key: "Pending", title: "准备校验" },
       { key: "BackingUp", title: "日期备份" },
       { key: "Deploying", title: "目录部署" }
     ];
+    if (includeHealthCheck) {
+      stages.push({ key: "HealthChecking", title: "健康观察" });
+    }
+    return stages;
   }
 
   return [
@@ -205,11 +237,14 @@ export function getUpgradeStageDefinitions(
 }
 
 export function getSkippedStagesLabel(
-  deployMode?: ServiceDeployMode | null
+  deployMode?: ServiceDeployMode | null,
+  healthCheckType?: HealthCheckType | null,
+  steps?: Pick<UpgradeStepItem, "stage">[] | null
 ): string {
-  return deployMode === "WebDirectory"
-    ? "目录发布模式：已跳过停服 / 启服 / 健康观察"
-    : "";
+  if (deployMode !== "WebDirectory") return "";
+  return hasHealthCheckingStage(deployMode, healthCheckType, steps)
+    ? "目录发布模式：已跳过停服 / 启服（已启用应用级健康检查）"
+    : "目录发布模式：已跳过停服 / 启服 / 健康观察";
 }
 
 export function resolveUpgradeActiveStepIndex(
@@ -221,6 +256,18 @@ export function resolveUpgradeActiveStepIndex(
 
   const directIdx = stages.findIndex(s => s.key === progress.status);
   if (directIdx >= 0) return directIdx;
+
+  if (progress.status === "Failed" || progress.status === "RolledBack") {
+    const failedStep = [...(progress.steps || [])]
+      .reverse()
+      .find(step => step.isCompleted !== false && !step.isSuccess);
+    if (failedStep) {
+      const failedIdx = stages.findIndex(
+        s => s.key.toLowerCase() === (failedStep.stage || "").toLowerCase()
+      );
+      if (failedIdx >= 0) return failedIdx;
+    }
+  }
 
   let maxIdx = 0;
   for (const step of progress.steps || []) {

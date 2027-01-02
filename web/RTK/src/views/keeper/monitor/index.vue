@@ -73,6 +73,7 @@ const appHealthConfig: Record<
 > = {
   Healthy: { label: "健康", type: "success" },
   Unhealthy: { label: "异常", type: "danger" },
+  Unknown: { label: "待探测", type: "info" },
   NotConfigured: { label: "未配置", type: "info" }
 };
 
