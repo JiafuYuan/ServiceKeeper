@@ -16,7 +16,7 @@ namespace Yi.Abp.Domain.Entities
 
         public DateTime StartedAt { get; set; }
 
-        public DateTime FinishedAt { get; set; }
+        public DateTime? FinishedAt { get; set; }
 
         public bool IsSuccess { get; set; }
 

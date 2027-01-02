@@ -337,13 +337,7 @@ namespace Yi.Abp.Application.Services
                 input.RelativePath,
                 input.Content ?? string.Empty);
 
-            var snapshot = _monitorStore.GetSnapshot(service.Id);
-            var useEntityStatus = snapshot == null ||
-                                  (service.LastCheckTime.HasValue &&
-                                   (!snapshot.LastCheckTime.HasValue ||
-                                    service.LastCheckTime.Value > snapshot.LastCheckTime.Value));
-            var effectiveStatus = useEntityStatus ? service.LastKnownStatus : snapshot!.Status;
-            var isRunning = effectiveStatus == ServiceStatusEnum.Running;
+            var isRunning = IsServiceCurrentlyRunning(service);
 
             return new SaveConfigFileResultDto
             {
@@ -373,6 +367,86 @@ namespace Yi.Abp.Application.Services
                 BytePositionInLine = result.BytePositionInLine,
                 ErrorMessage = result.ErrorMessage
             };
+        }
+
+        [HttpGet("{serviceId:guid}/diff")]
+        [Permission(ServiceKeeperPermissions.ConfigRead)]
+        public async Task<ConfigDiffDto> DiffAsync(
+            [FromRoute] Guid serviceId,
+            [FromQuery] string leftRelativePath,
+            [FromQuery] string rightRelativePath)
+        {
+            var service = await GetRequiredServiceAsync(serviceId);
+            var diff = await _configManager.DiffFilesAsync(
+                service.WorkDirectory,
+                leftRelativePath,
+                rightRelativePath);
+
+            return new ConfigDiffDto
+            {
+                LeftRelativePath = diff.LeftRelativePath,
+                RightRelativePath = diff.RightRelativePath,
+                LeftContent = diff.LeftContent,
+                RightContent = diff.RightContent,
+                LeftEncoding = diff.LeftEncoding,
+                RightEncoding = diff.RightEncoding,
+                AddedLineCount = diff.AddedLineCount,
+                RemovedLineCount = diff.RemovedLineCount,
+                IsFallbackDiff = diff.IsFallbackDiff,
+                Lines = diff.Lines.Select(l => new ConfigDiffLineDto
+                {
+                    Type = l.Type,
+                    LeftLineNumber = l.LeftLineNumber,
+                    RightLineNumber = l.RightLineNumber,
+                    Text = l.Text
+                }).ToList()
+            };
+        }
+
+        [HttpPost("{serviceId:guid}/restore-backup")]
+        [Permission(ServiceKeeperPermissions.ConfigEdit)]
+        public async Task<RestoreConfigBackupResultDto> RestoreBackupAsync(
+            [FromRoute] Guid serviceId,
+            [FromBody] RestoreConfigBackupInput input)
+        {
+            if (input == null)
+            {
+                throw new UserFriendlyException("请求参数不能为空。");
+            }
+
+            var service = await GetRequiredServiceAsync(serviceId);
+            var restore = await _configManager.RestoreBackupAsync(
+                service.WorkDirectory,
+                input.TargetRelativePath,
+                input.BackupRelativePath);
+
+            var isRunning = IsServiceCurrentlyRunning(service);
+
+            return new RestoreConfigBackupResultDto
+            {
+                TargetRelativePath = restore.TargetRelativePath,
+                RestoredFromBackup = restore.RestoredFromBackup,
+                NewBackupRelativePath = restore.NewBackupRelativePath,
+                SavedAt = restore.SavedAt,
+                ServiceIsRunning = isRunning,
+                SuggestRestart = isRunning
+            };
+        }
+
+        private bool IsServiceCurrentlyRunning(ManagedServiceEntity service)
+        {
+            if (service.DeployMode == ServiceDeployModeEnum.WebDirectory)
+            {
+                return false;
+            }
+
+            var snapshot = _monitorStore.GetSnapshot(service.Id);
+            var useEntityStatus = snapshot == null ||
+                                  (service.LastCheckTime.HasValue &&
+                                   (!snapshot.LastCheckTime.HasValue ||
+                                    service.LastCheckTime.Value > snapshot.LastCheckTime.Value));
+            var effectiveStatus = useEntityStatus ? service.LastKnownStatus : snapshot!.Status;
+            return effectiveStatus == ServiceStatusEnum.Running;
         }
 
         private async Task<ManagedServiceEntity> GetRequiredServiceAsync(Guid serviceId)

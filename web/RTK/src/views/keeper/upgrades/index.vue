@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, toRaw } from "vue";
+import {
+  ref,
+  reactive,
+  computed,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+  onDeactivated,
+  toRaw
+} from "vue";
 import { message } from "@/utils/message";
 import { PureTableBar } from "@/components/RePureTableBar";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
@@ -11,8 +20,15 @@ import {
 import {
   getUpgradeLogs,
   getUpgradeLogDetail,
+  getUpgradeLogProgress,
+  isTerminalUpgradeStatus,
+  getUpgradeStageDefinitions,
+  getSkippedStagesLabel,
+  resolveUpgradeActiveStepIndex,
+  resolveUpgradeStepStatus,
   type ServiceUpgradeLogItem,
   type ServiceUpgradeLogDetail,
+  type UpgradeProgressInfo,
   type UpgradeOperationType,
   type UpgradeStatus
 } from "@/api/keeper/upgrade";
@@ -22,6 +38,9 @@ import UpgradeDrawer, {
 import BackupRollbackDrawer, {
   type BackupRollbackServiceTarget
 } from "@/views/keeper/services/BackupRollbackDrawer.vue";
+import ConfigDrawer, {
+  type ConfigDrawerServiceTarget
+} from "@/views/keeper/services/ConfigDrawer.vue";
 
 import Refresh from "@iconify-icons/ep/refresh";
 
@@ -37,12 +56,55 @@ const dataList = ref<ServiceUpgradeLogItem[]>([]);
 const detailDrawerVisible = ref(false);
 const detailLoading = ref(false);
 const activeDetail = ref<ServiceUpgradeLogDetail | null>(null);
+const activeProgress = ref<UpgradeProgressInfo | null>(null);
+const detailPolling = ref(false);
+let detailPollTimer: ReturnType<typeof setInterval> | null = null;
+let detailPollInFlight = false;
 
 const upgradeDrawerVisible = ref(false);
 const upgradeTarget = ref<UpgradeDrawerServiceTarget | null>(null);
 
 const rollbackDrawerVisible = ref(false);
 const rollbackTarget = ref<BackupRollbackServiceTarget | null>(null);
+
+const configDrawerVisible = ref(false);
+const configTarget = ref<ConfigDrawerServiceTarget | null>(null);
+
+const detailDeployMode = computed(() => {
+  if (activeProgress.value?.deployMode) {
+    return activeProgress.value.deployMode;
+  }
+  const svcId = activeDetail.value?.serviceId;
+  return (
+    services.value.find(s => s.id === svcId)?.deployMode ?? "WindowsService"
+  );
+});
+
+const detailOperationType = computed<UpgradeOperationType>(
+  () =>
+    activeProgress.value?.operationType ??
+    activeDetail.value?.operationType ??
+    "Upgrade"
+);
+
+const detailStageDefinitions = computed(() =>
+  getUpgradeStageDefinitions(detailDeployMode.value, detailOperationType.value)
+);
+
+const detailSkippedStagesNotice = computed(() =>
+  getSkippedStagesLabel(detailDeployMode.value)
+);
+
+const detailActiveStepIndex = computed(() =>
+  resolveUpgradeActiveStepIndex(
+    activeProgress.value,
+    detailStageDefinitions.value
+  )
+);
+
+const detailStepStatus = computed<"process" | "finish" | "error" | "wait">(() =>
+  resolveUpgradeStepStatus(activeProgress.value?.status)
+);
 
 const queryForm = reactive({
   serviceId: "",
@@ -184,13 +246,83 @@ function handleCurrentChange(val: number) {
   void onSearch();
 }
 
+function stopDetailPolling() {
+  if (detailPollTimer !== null) {
+    clearInterval(detailPollTimer);
+    detailPollTimer = null;
+  }
+  detailPolling.value = false;
+  detailPollInFlight = false;
+}
+
+async function pollDetailProgressOnce(logId: string) {
+  if (detailPollInFlight || !logId) return;
+  detailPollInFlight = true;
+  try {
+    const res = await getUpgradeLogProgress(logId);
+    const prog = res.data;
+    activeProgress.value = prog;
+    if (activeDetail.value && activeDetail.value.id === logId) {
+      activeDetail.value = {
+        ...activeDetail.value,
+        status: prog.status,
+        backupPath: prog.backupPath ?? activeDetail.value.backupPath,
+        autoRolledBack: prog.autoRolledBack,
+        errorMessage: prog.errorMessage,
+        durationMs: prog.durationMs,
+        finishedAt: prog.finishedAt,
+        steps: prog.steps,
+        skippedFiles: prog.skippedFiles,
+        skippedFileCount: prog.skippedFiles.length
+      };
+    }
+
+    if (prog.isTerminal) {
+      stopDetailPolling();
+      try {
+        const finalDetail = await getUpgradeLogDetail(logId);
+        activeDetail.value = finalDetail.data;
+      } catch {
+        /* 保留当前进度数据 */
+      }
+      void onSearch();
+    }
+  } catch {
+    /* 轮询单次异常不中断，待用户手动关闭或下轮恢复 */
+  } finally {
+    detailPollInFlight = false;
+  }
+}
+
+function startDetailPolling(logId: string) {
+  stopDetailPolling();
+  detailPolling.value = true;
+  void pollDetailProgressOnce(logId);
+  detailPollTimer = setInterval(() => {
+    void pollDetailProgressOnce(logId);
+  }, 1000);
+}
+
 async function openDetailDrawer(row: ServiceUpgradeLogItem) {
+  stopDetailPolling();
   detailDrawerVisible.value = true;
   detailLoading.value = true;
   activeDetail.value = null;
+  activeProgress.value = null;
   try {
     const res = await getUpgradeLogDetail(row.id);
     activeDetail.value = res.data;
+
+    if (!isTerminalUpgradeStatus(res.data.status)) {
+      startDetailPolling(row.id);
+    } else {
+      try {
+        const progRes = await getUpgradeLogProgress(row.id);
+        activeProgress.value = progRes.data;
+      } catch {
+        /* 历史记录进度查询失败不影响明细展示 */
+      }
+    }
   } catch {
     /* 错误已由全局拦截器提示 */
   } finally {
@@ -215,6 +347,7 @@ function openQuickUpgrade(serviceId?: string) {
   upgradeTarget.value = {
     id: svc.id,
     serviceName: svc.serviceName,
+    deployMode: svc.deployMode,
     displayName: svc.displayName,
     currentVersion: svc.currentVersion,
     preservePatterns: svc.preservePatterns,
@@ -234,10 +367,29 @@ function openQuickRollback(serviceId?: string) {
   rollbackTarget.value = {
     id: svc.id,
     serviceName: svc.serviceName,
+    deployMode: svc.deployMode,
     displayName: svc.displayName,
     currentVersion: svc.currentVersion
   };
   rollbackDrawerVisible.value = true;
+}
+
+function handleOpenConfigDiff(payload: {
+  serviceId: string;
+  relativePath: string;
+}) {
+  const svc = services.value.find(s => s.id === payload.serviceId);
+  upgradeDrawerVisible.value = false;
+  detailDrawerVisible.value = false;
+  configTarget.value = {
+    id: payload.serviceId,
+    serviceName: svc?.serviceName || activeDetail.value?.serviceName || "",
+    deployMode: svc?.deployMode,
+    displayName: svc?.displayName,
+    initialFilePath: payload.relativePath,
+    autoDiffNew: true
+  };
+  configDrawerVisible.value = true;
 }
 
 function handleActionCompleted() {
@@ -245,9 +397,23 @@ function handleActionCompleted() {
   void onSearch();
 }
 
+watch(detailDrawerVisible, visible => {
+  if (!visible) {
+    stopDetailPolling();
+  }
+});
+
 onMounted(() => {
   void loadServices();
   void onSearch();
+});
+
+onBeforeUnmount(() => {
+  stopDetailPolling();
+});
+
+onDeactivated(() => {
+  stopDetailPolling();
 });
 </script>
 
@@ -402,8 +568,13 @@ onMounted(() => {
           <template #status="{ row }">
             <el-tag
               :type="statusConfig[row.status as UpgradeStatus]?.type ?? 'info'"
+              :effect="isTerminalUpgradeStatus(row.status) ? 'light' : 'dark'"
               size="small"
             >
+              <span
+                v-if="!isTerminalUpgradeStatus(row.status)"
+                class="inline-block w-1.5 h-1.5 rounded-full bg-white animate-pulse mr-1 align-middle"
+              />
               {{ statusConfig[row.status as UpgradeStatus]?.label ?? row.status }}
             </el-tag>
           </template>
@@ -435,11 +606,11 @@ onMounted(() => {
             <div class="flex items-center gap-2">
               <el-button
                 link
-                type="primary"
+                :type="isTerminalUpgradeStatus(row.status) ? 'primary' : 'success'"
                 size="small"
                 @click="openDetailDrawer(row)"
               >
-                查看明细
+                {{ isTerminalUpgradeStatus(row.status) ? "查看明细" : "查看实时进度" }}
               </el-button>
               <el-button
                 link
@@ -464,6 +635,55 @@ onMounted(() => {
     >
       <div v-loading="detailLoading" class="flex flex-col gap-4 min-h-[240px]">
         <template v-if="activeDetail">
+          <!-- 实时进度条与健康观察倒计时 -->
+          <div
+            v-if="activeProgress"
+            class="border border-gray-200 dark:border-gray-700 rounded p-3 flex flex-col gap-2.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium">
+                  执行阶段进度
+                  <span v-if="detailPolling" class="text-blue-500 font-normal ml-1">
+                    （每 1 秒自动刷新，抵达终态自动停止）
+                  </span>
+                </span>
+                <el-tag
+                  v-if="detailSkippedStagesNotice"
+                  size="small"
+                  type="info"
+                  effect="plain"
+                >
+                  {{ detailSkippedStagesNotice }}
+                </el-tag>
+              </div>
+              <el-tag
+                v-if="
+                  activeProgress.status === 'HealthChecking' &&
+                  activeProgress.healthCheckRemainingSeconds != null
+                "
+                type="warning"
+                effect="dark"
+                size="small"
+              >
+                健康观察倒计时：{{ activeProgress.healthCheckRemainingSeconds }}s / {{ activeProgress.healthCheckSeconds }}s
+              </el-tag>
+            </div>
+            <el-steps
+              :active="detailActiveStepIndex"
+              :process-status="detailStepStatus"
+              finish-status="success"
+              align-center
+              simple
+            >
+              <el-step
+                v-for="stage in detailStageDefinitions"
+                :key="stage.key"
+                :title="stage.title"
+              />
+            </el-steps>
+          </div>
+
           <el-descriptions :column="2" border size="small">
             <el-descriptions-item label="服务名">
               <span class="font-mono font-medium">{{ activeDetail.serviceName }}</span>
@@ -541,8 +761,14 @@ onMounted(() => {
               <el-timeline-item
                 v-for="(step, idx) in activeDetail.steps"
                 :key="idx"
-                :type="step.isSuccess ? 'success' : 'danger'"
-                :timestamp="`${step.startedAt} ~ ${step.finishedAt} · ${formatDuration(step.durationMs)}`"
+                :type="
+                  step.isCompleted === false
+                    ? 'primary'
+                    : step.isSuccess
+                      ? 'success'
+                      : 'danger'
+                "
+                :timestamp="`${step.startedAt}${step.finishedAt ? ` ~ ${step.finishedAt}` : ' (执行中)'} · ${formatDuration(step.durationMs)}`"
               >
                 <div class="text-xs font-medium">
                   <span>{{ step.stepName }}</span>
@@ -583,9 +809,27 @@ onMounted(() => {
               </el-table-column>
               <el-table-column label=".new 参考文件路径" prop="newFileRelativePath" min-width="200">
                 <template #default="{ row }">
-                  <code v-if="row.newFileRelativePath" class="font-mono text-xs text-blue-600">
-                    {{ row.newFileRelativePath }}
-                  </code>
+                  <div
+                    v-if="row.newFileRelativePath"
+                    class="flex items-center justify-between gap-2"
+                  >
+                    <code class="font-mono text-xs text-blue-600 truncate">
+                      {{ row.newFileRelativePath }}
+                    </code>
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      @click="
+                        handleOpenConfigDiff({
+                          serviceId: activeDetail.serviceId,
+                          relativePath: row.relativePath
+                        })
+                      "
+                    >
+                      对比 .new
+                    </el-button>
+                  </div>
                   <span v-else class="text-gray-400">-</span>
                 </template>
               </el-table-column>
@@ -603,6 +847,7 @@ onMounted(() => {
       v-model:visible="upgradeDrawerVisible"
       :service="upgradeTarget"
       @completed="handleActionCompleted"
+      @open-config-diff="handleOpenConfigDiff"
     />
 
     <!-- 快捷历史备份回滚抽屉 -->
@@ -610,6 +855,13 @@ onMounted(() => {
       v-model:visible="rollbackDrawerVisible"
       :service="rollbackTarget"
       @completed="handleActionCompleted"
+    />
+
+    <!-- 配置管理与 .new 对比抽屉 -->
+    <ConfigDrawer
+      v-model:visible="configDrawerVisible"
+      :service="configTarget"
+      @restarted="handleActionCompleted"
     />
   </div>
 </template>

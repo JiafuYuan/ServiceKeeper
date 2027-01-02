@@ -6,7 +6,9 @@ import PreservePickerDialog from "./PreservePickerDialog.vue";
 import HostPathPickerDialog from "./HostPathPickerDialog.vue";
 import {
   DEFAULT_PRESERVE_PATTERNS,
-  type ManagedServiceFormModel
+  detectStartupPrograms,
+  type ManagedServiceFormModel,
+  type StartupProgramCandidate
 } from "@/api/keeper/service";
 
 const props = defineProps<{
@@ -22,6 +24,11 @@ const preservePickerVisible = ref(false);
 const hostPickerVisible = ref(false);
 const hostPickerMode = ref<"directory" | "executable">("directory");
 const isWebDirectory = computed(() => formData.value.deployMode === "WebDirectory");
+
+const detectingStartup = ref(false);
+const detectedCandidates = ref<StartupProgramCandidate[]>([]);
+const detectStatusHint = ref("");
+const detectStatusType = ref<"info" | "success" | "warning">("info");
 
 const SERVICE_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$/;
 const WINDOWS_DRIVE_ABS_PATH_REGEX = /^[A-Za-z]:[\\/]/;
@@ -204,6 +211,8 @@ function openHostPicker(mode: "directory" | "executable") {
 function handleHostPathSelected(selectedPath: string) {
   if (hostPickerMode.value === "directory") {
     formData.value.workDirectory = selectedPath;
+    detectedCandidates.value = [];
+    detectStatusHint.value = "";
     ruleFormRef.value?.clearValidate("workDirectory");
   } else {
     formData.value.executablePath = selectedPath;
@@ -222,6 +231,72 @@ function handleHostPathSelected(selectedPath: string) {
         ruleFormRef.value?.clearValidate("workDirectory");
       }
     }
+  }
+}
+
+function startupKindLabel(kind: string): {
+  label: string;
+  type: "success" | "primary" | "info";
+} {
+  if (kind === "DotNetAppHost") {
+    return { label: ".NET AppHost", type: "success" };
+  }
+  if (kind === "DotNetDll") {
+    return { label: ".NET DLL", type: "primary" };
+  }
+  return { label: "Native EXE", type: "info" };
+}
+
+function applyStartupCandidate(candidate: StartupProgramCandidate) {
+  formData.value.executablePath = candidate.executablePath;
+  formData.value.arguments = candidate.arguments || "";
+  ruleFormRef.value?.clearValidate("executablePath");
+  message(`已填入启动程序：${candidate.executablePath}${candidate.arguments ? ` ${candidate.arguments}` : ""}`, {
+    type: "success"
+  });
+}
+
+async function handleDetectStartup() {
+  const dir = formData.value.workDirectory?.trim();
+  if (!dir) {
+    message("请先选择或填写「工作目录」后再自动识别启动程序", {
+      type: "warning"
+    });
+    return;
+  }
+
+  detectingStartup.value = true;
+  detectStatusHint.value = "";
+  try {
+    const res = await detectStartupPrograms(dir);
+    const data = res.data;
+    if (!data.directoryExists) {
+      detectedCandidates.value = [];
+      detectStatusType.value = "warning";
+      detectStatusHint.value = `目录不存在：${data.workDirectory}`;
+      return;
+    }
+
+    detectedCandidates.value = data.candidates || [];
+    if (detectedCandidates.value.length === 0) {
+      detectStatusType.value = "warning";
+      detectStatusHint.value = `已扫描 ${data.scannedFileCount} 个文件，未识别到常见可执行程序，请手动填写或选择主程序。`;
+      return;
+    }
+
+    detectStatusType.value = "success";
+    const truncTip = data.isTruncated ? "（已达 2000 文件扫描上限，仅展示前序候选）" : "";
+    detectStatusHint.value = `已扫描 ${data.scannedFileCount} 个文件，识别到 ${detectedCandidates.value.length} 个候选启动程序${truncTip}，点击下方条目即可一键填充。`;
+  } catch (err: any) {
+    detectedCandidates.value = [];
+    detectStatusType.value = "warning";
+    detectStatusHint.value =
+      err?.response?.data?.error?.message ||
+      err?.response?.data?.message ||
+      err?.message ||
+      "扫描工作目录失败";
+  } finally {
+    detectingStartup.value = false;
   }
 }
 
@@ -367,17 +442,102 @@ defineExpose({ getRef });
         :label="isWebDirectory ? '目标发布目录' : '工作目录'"
         prop="workDirectory"
       >
-        <el-input
-          v-model="formData.workDirectory"
-          :placeholder="isWebDirectory ? '例如：D:\\WebSites\\MyPortal' : '例如：D:\\Publish\\SatelliteIoT'"
-          clearable
-        >
-          <template #append>
-            <el-button @click="openHostPicker('directory')">
-              选择目录
+        <div class="w-full flex flex-col gap-2">
+          <div class="flex gap-2">
+            <el-input
+              v-model="formData.workDirectory"
+              :placeholder="isWebDirectory ? '例如：D:\\WebSites\\MyPortal' : '例如：D:\\Publish\\SatelliteIoT'"
+              clearable
+              class="flex-1"
+            >
+              <template #append>
+                <el-button @click="openHostPicker('directory')">
+                  选择目录
+                </el-button>
+              </template>
+            </el-input>
+            <el-button
+              v-if="!isWebDirectory"
+              type="primary"
+              plain
+              :loading="detectingStartup"
+              @click="handleDetectStartup"
+            >
+              自动识别启动程序
             </el-button>
-          </template>
-        </el-input>
+          </div>
+
+          <div
+            v-if="!isWebDirectory && (detectStatusHint || detectedCandidates.length > 0)"
+            class="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900/60 p-2.5 text-xs flex flex-col gap-2"
+          >
+            <div
+              class="flex items-center justify-between gap-2"
+              :class="
+                detectStatusType === 'success'
+                  ? 'text-green-600 dark:text-green-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              "
+            >
+              <span>{{ detectStatusHint }}</span>
+              <el-button
+                link
+                size="small"
+                type="info"
+                @click="
+                  detectedCandidates = [];
+                  detectStatusHint = '';
+                "
+              >
+                收起
+              </el-button>
+            </div>
+            <div
+              v-if="detectedCandidates.length > 0"
+              class="flex flex-col gap-1.5 max-h-[168px] overflow-auto"
+            >
+              <div
+                v-for="cand in detectedCandidates"
+                :key="`${cand.kind}:${cand.relativePath}`"
+                class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-gray-200 dark:border-gray-700 hover:border-blue-400 hover:bg-blue-50/50 dark:hover:bg-blue-900/20 cursor-pointer transition-colors"
+                @click="applyStartupCandidate(cand)"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <el-tag
+                      v-if="cand.isRecommended"
+                      size="small"
+                      type="success"
+                      effect="dark"
+                    >
+                      推荐
+                    </el-tag>
+                    <el-tag
+                      size="small"
+                      :type="startupKindLabel(cand.kind).type"
+                      effect="plain"
+                    >
+                      {{ startupKindLabel(cand.kind).label }}
+                    </el-tag>
+                    <code class="font-mono font-medium truncate">
+                      {{ cand.executablePath }}
+                    </code>
+                    <code
+                      v-if="cand.arguments"
+                      class="font-mono text-blue-600 dark:text-blue-400 truncate"
+                    >
+                      {{ cand.arguments }}
+                    </code>
+                  </div>
+                  <div class="text-[11px] text-gray-400 mt-0.5 truncate">
+                    {{ cand.reason }}
+                  </div>
+                </div>
+                <el-button link type="primary" size="small">填入</el-button>
+              </div>
+            </div>
+          </div>
+        </div>
       </el-form-item>
 
       <template v-if="!isWebDirectory">

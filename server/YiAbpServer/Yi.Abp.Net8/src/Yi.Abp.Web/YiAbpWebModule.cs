@@ -313,6 +313,7 @@ namespace Yi.Abp.Web
             });
             context.Services.AddHostedService<ServiceMonitorHostedService>();
             context.Services.AddHostedService<NotificationDispatchHostedService>();
+            context.Services.AddHostedService(sp => sp.GetRequiredService<UpgradeBackgroundRunner>());
             service.AddHealthChecks();
 
             Configure<AbpEndpointRouterOptions>(options =>

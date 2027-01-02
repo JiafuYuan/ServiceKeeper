@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Volo.Abp;
 using Volo.Abp.DependencyInjection;
 
@@ -102,8 +103,57 @@ namespace Yi.Abp.Domain.Managers
         public string? ErrorMessage { get; set; }
     }
 
+    public class ConfigDiffLine
+    {
+        public const string TypeUnchanged = "Unchanged";
+        public const string TypeAdded = "Added";
+        public const string TypeRemoved = "Removed";
+
+        public string Type { get; set; } = TypeUnchanged;
+
+        public int? LeftLineNumber { get; set; }
+
+        public int? RightLineNumber { get; set; }
+
+        public string Text { get; set; } = string.Empty;
+    }
+
+    public class ConfigDiffResult
+    {
+        public string LeftRelativePath { get; set; } = string.Empty;
+
+        public string RightRelativePath { get; set; } = string.Empty;
+
+        public string LeftContent { get; set; } = string.Empty;
+
+        public string RightContent { get; set; } = string.Empty;
+
+        public string LeftEncoding { get; set; } = "UTF-8";
+
+        public string RightEncoding { get; set; } = "UTF-8";
+
+        public int AddedLineCount { get; set; }
+
+        public int RemovedLineCount { get; set; }
+
+        public bool IsFallbackDiff { get; set; }
+
+        public List<ConfigDiffLine> Lines { get; set; } = new();
+    }
+
+    public class ConfigRestoreBackupResult
+    {
+        public string TargetRelativePath { get; set; } = string.Empty;
+
+        public string RestoredFromBackup { get; set; } = string.Empty;
+
+        public string? NewBackupRelativePath { get; set; }
+
+        public DateTime SavedAt { get; set; }
+    }
+
     /// <summary>
-    /// 在线配置浏览、安全读取、JSON 校验、自动 .bak 备份与原子落盘管理器
+    /// 在线配置浏览、安全读取、JSON 校验、自动 .bak 备份、可视化 Diff 与一键还原管理器
     /// </summary>
     public interface IServiceConfigManager
     {
@@ -126,6 +176,18 @@ namespace Yi.Abp.Domain.Managers
             CancellationToken cancellationToken = default);
 
         JsonValidationResult ValidateJson(string content);
+
+        Task<ConfigDiffResult> DiffFilesAsync(
+            string workDirectory,
+            string leftRelativePath,
+            string rightRelativePath,
+            CancellationToken cancellationToken = default);
+
+        Task<ConfigRestoreBackupResult> RestoreBackupAsync(
+            string workDirectory,
+            string targetRelativePath,
+            string backupRelativePath,
+            CancellationToken cancellationToken = default);
     }
 
     public class ServiceConfigManager : IServiceConfigManager, ITransientDependency
@@ -133,6 +195,11 @@ namespace Yi.Abp.Domain.Managers
         public const int MaxFileSizeBytes = 2 * 1024 * 1024;
         public const int MaxDirectoryEntries = 500;
         public const int BinaryProbeBytes = 8192;
+        public const long MaxLcsCellProduct = 2_000_000L;
+
+        private static readonly Regex BackupTimestampSuffixRegex = new(
+            @"^\d{8}_\d{6}(?:_\d{3})?(?:_(?:\d+|[0-9a-fA-F]{32}))?$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private static readonly HashSet<string> EditableTextExtensions = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -554,6 +621,480 @@ namespace Yi.Abp.Domain.Managers
             }
         }
 
+        public async Task<ConfigDiffResult> DiffFilesAsync(
+            string workDirectory,
+            string leftRelativePath,
+            string rightRelativePath,
+            CancellationToken cancellationToken = default)
+        {
+            var left = await ReadTextFileStrictlyAsync(workDirectory, leftRelativePath, "左侧文件", cancellationToken);
+            var right = await ReadTextFileStrictlyAsync(workDirectory, rightRelativePath, "右侧文件", cancellationToken);
+
+            var leftLines = SplitNormalizedLines(left.Content);
+            var rightLines = SplitNormalizedLines(right.Content);
+
+            var (lines, addedCount, removedCount, isFallback) = ComputeLineDiff(leftLines, rightLines);
+
+            return new ConfigDiffResult
+            {
+                LeftRelativePath = left.RelativePath,
+                RightRelativePath = right.RelativePath,
+                LeftContent = left.Content,
+                RightContent = right.Content,
+                LeftEncoding = left.Encoding,
+                RightEncoding = right.Encoding,
+                AddedLineCount = addedCount,
+                RemovedLineCount = removedCount,
+                IsFallbackDiff = isFallback,
+                Lines = lines
+            };
+        }
+
+        public async Task<ConfigRestoreBackupResult> RestoreBackupAsync(
+            string workDirectory,
+            string targetRelativePath,
+            string backupRelativePath,
+            CancellationToken cancellationToken = default)
+        {
+            var targetResolved = _pathGuard.ResolveFilePath(workDirectory, targetRelativePath);
+            var backupResolved = _pathGuard.ResolveFilePath(workDirectory, backupRelativePath);
+
+            if (Directory.Exists(targetResolved.FullPath))
+            {
+                throw new UserFriendlyException($"目标路径是目录，不能作为配置文件还原：{targetResolved.RelativePath}");
+            }
+
+            var targetFileName = Path.GetFileName(targetResolved.FullPath);
+            if (IsBackupFileName(targetFileName))
+            {
+                throw new UserFriendlyException("目标文件本身为 .bak 备份文件，禁止向 .bak 文件执行还原覆盖。");
+            }
+
+            var backupFileName = Path.GetFileName(backupResolved.FullPath);
+            var targetParentRel = GetParentRelativePath(targetResolved.RelativePath);
+            var backupParentRel = GetParentRelativePath(backupResolved.RelativePath);
+            if (!string.Equals(targetParentRel, backupParentRel, StringComparison.OrdinalIgnoreCase) ||
+                !IsValidBackupForTarget(targetFileName, backupFileName))
+            {
+                throw new UserFriendlyException(
+                    $"安全拦截：\"{backupResolved.RelativePath}\" 不是 \"{targetResolved.RelativePath}\" 的同目录合法时间戳 .bak 备份文件，已拒绝还原。");
+            }
+
+            if (Directory.Exists(backupResolved.FullPath) || !File.Exists(backupResolved.FullPath))
+            {
+                throw new UserFriendlyException($"指定的备份文件不存在：{backupResolved.RelativePath}");
+            }
+
+            var backupData = await ReadTextFileStrictlyAsync(workDirectory, backupRelativePath, "备份文件", cancellationToken);
+
+            // 若目标文件为 .json，还原前先校验备份内容 JSON 合法性，失败绝不破坏现网
+            if (targetFileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            {
+                var validation = ValidateJson(backupData.Content);
+                if (!validation.IsValid)
+                {
+                    var posInfo = validation.LineNumber.HasValue
+                        ? $"第 {validation.LineNumber.Value} 行，第 {validation.BytePositionInLine ?? 0} 字节"
+                        : "语法错误";
+                    throw new UserFriendlyException($"备份文件 JSON 语法校验失败（{posInfo}），已中止还原以保护现网：{validation.ErrorMessage}");
+                }
+            }
+
+            var parentDir = Path.GetDirectoryName(targetResolved.FullPath);
+            if (string.IsNullOrWhiteSpace(parentDir))
+            {
+                throw new UserFriendlyException("无法确定目标配置文件父目录。");
+            }
+
+            Directory.CreateDirectory(parentDir);
+
+            // 还原前先对当前现网目标文件自动生成新的时间戳 .bak 备份
+            var existingExists = File.Exists(targetResolved.FullPath);
+            string? newBackupRelativePath = null;
+            string? createdBackupFullPath = null;
+            if (existingExists)
+            {
+                try
+                {
+                    createdBackupFullPath = await CreateUniqueBackupAsync(
+                        targetResolved.FullPath,
+                        parentDir,
+                        targetFileName,
+                        cancellationToken);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new UserFriendlyException($"还原前备份当前现网配置失败，已中止还原：{ex.Message}");
+                }
+
+                newBackupRelativePath = CombineRelativePath(targetParentRel, Path.GetFileName(createdBackupFullPath));
+            }
+
+            // 原子替换写入目标文件（完整保留备份文件原始字节与编码）
+            var tempFullPath = Path.Combine(parentDir, $".{targetFileName}.{Guid.NewGuid():N}.sktmp");
+            try
+            {
+                await using (var fs = new FileStream(
+                    tempFullPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 4096,
+                    FileOptions.WriteThrough))
+                {
+                    await fs.WriteAsync(backupData.RawBytes, cancellationToken);
+                    await fs.FlushAsync(cancellationToken);
+                }
+
+                if (existingExists && File.Exists(targetResolved.FullPath))
+                {
+                    try
+                    {
+                        File.Replace(tempFullPath, targetResolved.FullPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                    }
+                    catch (PlatformNotSupportedException)
+                    {
+                        File.Move(tempFullPath, targetResolved.FullPath, overwrite: true);
+                    }
+                }
+                else
+                {
+                    File.Move(tempFullPath, targetResolved.FullPath, overwrite: true);
+                }
+            }
+            catch (Exception ex) when (ex is not UserFriendlyException)
+            {
+                TryDeleteFile(tempFullPath);
+                if (!string.IsNullOrWhiteSpace(createdBackupFullPath))
+                {
+                    TryDeleteFile(createdBackupFullPath);
+                }
+
+                throw new UserFriendlyException($"还原配置文件失败：{ex.Message}");
+            }
+
+            return new ConfigRestoreBackupResult
+            {
+                TargetRelativePath = targetResolved.RelativePath,
+                RestoredFromBackup = backupResolved.RelativePath,
+                NewBackupRelativePath = newBackupRelativePath,
+                SavedAt = File.GetLastWriteTime(targetResolved.FullPath)
+            };
+        }
+
+        internal static bool IsValidBackupForTarget(string targetFileName, string backupFileName)
+        {
+            if (string.IsNullOrWhiteSpace(targetFileName) || string.IsNullOrWhiteSpace(backupFileName))
+            {
+                return false;
+            }
+
+            var expectedPrefix = targetFileName + ".";
+            if (!backupFileName.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase) ||
+                !backupFileName.EndsWith(".bak", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var suffixStart = expectedPrefix.Length;
+            var suffixEnd = backupFileName.Length - 4;
+            if (suffixEnd <= suffixStart)
+            {
+                return false;
+            }
+
+            var timestampPart = backupFileName[suffixStart..suffixEnd];
+            return BackupTimestampSuffixRegex.IsMatch(timestampPart);
+        }
+
+        internal static (List<ConfigDiffLine> Lines, int AddedCount, int RemovedCount, bool IsFallback) ComputeLineDiff(
+            string[] leftLines,
+            string[] rightLines)
+        {
+            var m = leftLines.Length;
+            var n = rightLines.Length;
+
+            if ((long)m * n > MaxLcsCellProduct)
+            {
+                return ComputeFallbackLinearDiff(leftLines, rightLines);
+            }
+
+            // 先裁剪首尾相同行，降低 LCS 矩阵规模同时保持 100% 精确结果
+            var prefixLen = 0;
+            while (prefixLen < m && prefixLen < n && string.Equals(leftLines[prefixLen], rightLines[prefixLen], StringComparison.Ordinal))
+            {
+                prefixLen++;
+            }
+
+            var suffixLen = 0;
+            while (suffixLen < (m - prefixLen) &&
+                   suffixLen < (n - prefixLen) &&
+                   string.Equals(leftLines[m - 1 - suffixLen], rightLines[n - 1 - suffixLen], StringComparison.Ordinal))
+            {
+                suffixLen++;
+            }
+
+            var midLeftLen = m - prefixLen - suffixLen;
+            var midRightLen = n - prefixLen - suffixLen;
+
+            var result = new List<ConfigDiffLine>(Math.Max(m, n) + 16);
+            var addedCount = 0;
+            var removedCount = 0;
+
+            for (var i = 0; i < prefixLen; i++)
+            {
+                result.Add(new ConfigDiffLine
+                {
+                    Type = ConfigDiffLine.TypeUnchanged,
+                    LeftLineNumber = i + 1,
+                    RightLineNumber = i + 1,
+                    Text = leftLines[i]
+                });
+            }
+
+            if (midLeftLen > 0 || midRightLen > 0)
+            {
+                // 后向 LCS DP 表：dp[i, j] 表示 midLeft[i..] 与 midRight[j..] 的 LCS 长度
+                var dp = new int[midLeftLen + 1, midRightLen + 1];
+                for (var i = midLeftLen - 1; i >= 0; i--)
+                {
+                    var leftLine = leftLines[prefixLen + i];
+                    for (var j = midRightLen - 1; j >= 0; j--)
+                    {
+                        if (string.Equals(leftLine, rightLines[prefixLen + j], StringComparison.Ordinal))
+                        {
+                            dp[i, j] = dp[i + 1, j + 1] + 1;
+                        }
+                        else
+                        {
+                            var down = dp[i + 1, j];
+                            var right = dp[i, j + 1];
+                            dp[i, j] = down >= right ? down : right;
+                        }
+                    }
+                }
+
+                var li = 0;
+                var ri = 0;
+                while (li < midLeftLen && ri < midRightLen)
+                {
+                    if (string.Equals(leftLines[prefixLen + li], rightLines[prefixLen + ri], StringComparison.Ordinal))
+                    {
+                        result.Add(new ConfigDiffLine
+                        {
+                            Type = ConfigDiffLine.TypeUnchanged,
+                            LeftLineNumber = prefixLen + li + 1,
+                            RightLineNumber = prefixLen + ri + 1,
+                            Text = leftLines[prefixLen + li]
+                        });
+                        li++;
+                        ri++;
+                    }
+                    else if (dp[li + 1, ri] >= dp[li, ri + 1])
+                    {
+                        result.Add(new ConfigDiffLine
+                        {
+                            Type = ConfigDiffLine.TypeRemoved,
+                            LeftLineNumber = prefixLen + li + 1,
+                            RightLineNumber = null,
+                            Text = leftLines[prefixLen + li]
+                        });
+                        removedCount++;
+                        li++;
+                    }
+                    else
+                    {
+                        result.Add(new ConfigDiffLine
+                        {
+                            Type = ConfigDiffLine.TypeAdded,
+                            LeftLineNumber = null,
+                            RightLineNumber = prefixLen + ri + 1,
+                            Text = rightLines[prefixLen + ri]
+                        });
+                        addedCount++;
+                        ri++;
+                    }
+                }
+
+                while (li < midLeftLen)
+                {
+                    result.Add(new ConfigDiffLine
+                    {
+                        Type = ConfigDiffLine.TypeRemoved,
+                        LeftLineNumber = prefixLen + li + 1,
+                        RightLineNumber = null,
+                        Text = leftLines[prefixLen + li]
+                    });
+                    removedCount++;
+                    li++;
+                }
+
+                while (ri < midRightLen)
+                {
+                    result.Add(new ConfigDiffLine
+                    {
+                        Type = ConfigDiffLine.TypeAdded,
+                        LeftLineNumber = null,
+                        RightLineNumber = prefixLen + ri + 1,
+                        Text = rightLines[prefixLen + ri]
+                    });
+                    addedCount++;
+                    ri++;
+                }
+            }
+
+            for (var s = 0; s < suffixLen; s++)
+            {
+                var leftIdx = m - suffixLen + s;
+                var rightIdx = n - suffixLen + s;
+                result.Add(new ConfigDiffLine
+                {
+                    Type = ConfigDiffLine.TypeUnchanged,
+                    LeftLineNumber = leftIdx + 1,
+                    RightLineNumber = rightIdx + 1,
+                    Text = leftLines[leftIdx]
+                });
+            }
+
+            return (result, addedCount, removedCount, false);
+        }
+
+        private static (List<ConfigDiffLine> Lines, int AddedCount, int RemovedCount, bool IsFallback) ComputeFallbackLinearDiff(
+            string[] leftLines,
+            string[] rightLines)
+        {
+            var maxLen = Math.Max(leftLines.Length, rightLines.Length);
+            var lines = new List<ConfigDiffLine>(maxLen);
+            var addedCount = 0;
+            var removedCount = 0;
+
+            for (var i = 0; i < maxLen; i++)
+            {
+                var hasLeft = i < leftLines.Length;
+                var hasRight = i < rightLines.Length;
+
+                if (hasLeft && hasRight && string.Equals(leftLines[i], rightLines[i], StringComparison.Ordinal))
+                {
+                    lines.Add(new ConfigDiffLine
+                    {
+                        Type = ConfigDiffLine.TypeUnchanged,
+                        LeftLineNumber = i + 1,
+                        RightLineNumber = i + 1,
+                        Text = leftLines[i]
+                    });
+                }
+                else
+                {
+                    if (hasLeft)
+                    {
+                        lines.Add(new ConfigDiffLine
+                        {
+                            Type = ConfigDiffLine.TypeRemoved,
+                            LeftLineNumber = i + 1,
+                            RightLineNumber = null,
+                            Text = leftLines[i]
+                        });
+                        removedCount++;
+                    }
+
+                    if (hasRight)
+                    {
+                        lines.Add(new ConfigDiffLine
+                        {
+                            Type = ConfigDiffLine.TypeAdded,
+                            LeftLineNumber = null,
+                            RightLineNumber = i + 1,
+                            Text = rightLines[i]
+                        });
+                        addedCount++;
+                    }
+                }
+            }
+
+            return (lines, addedCount, removedCount, true);
+        }
+
+        private static string[] SplitNormalizedLines(string content)
+        {
+            if (string.IsNullOrEmpty(content))
+            {
+                return Array.Empty<string>();
+            }
+
+            return content.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+        }
+
+        private async Task<(string RelativePath, string Content, string Encoding, byte[] RawBytes)> ReadTextFileStrictlyAsync(
+            string workDirectory,
+            string relativePath,
+            string fileLabel,
+            CancellationToken cancellationToken)
+        {
+            var resolved = _pathGuard.ResolveFilePath(workDirectory, relativePath);
+            if (!File.Exists(resolved.FullPath))
+            {
+                throw new UserFriendlyException($"{fileLabel}不存在：{resolved.RelativePath}");
+            }
+
+            var fileInfo = new FileInfo(resolved.FullPath);
+            if (fileInfo.Length > MaxFileSizeBytes)
+            {
+                throw new UserFriendlyException(
+                    $"{fileLabel}大小（{FormatSize(fileInfo.Length)}）超过上限（2 MB），已拒绝读取。");
+            }
+
+            byte[] rawBytes;
+            try
+            {
+                await using var stream = new FileStream(
+                    resolved.FullPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+
+                if (stream.Length > MaxFileSizeBytes)
+                {
+                    throw new UserFriendlyException($"{fileLabel}大小超过上限（2 MB）。");
+                }
+
+                rawBytes = new byte[stream.Length];
+                var totalRead = 0;
+                while (totalRead < rawBytes.Length)
+                {
+                    var read = await stream.ReadAsync(
+                        rawBytes.AsMemory(totalRead, rawBytes.Length - totalRead),
+                        cancellationToken);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    totalRead += read;
+                }
+
+                if (totalRead < rawBytes.Length)
+                {
+                    Array.Resize(ref rawBytes, totalRead);
+                }
+            }
+            catch (UserFriendlyException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new UserFriendlyException($"读取{fileLabel}失败：{ex.Message}");
+            }
+
+            if (ContainsNullByte(rawBytes, BinaryProbeBytes))
+            {
+                throw new UserFriendlyException($"检测到{fileLabel}为二进制文件（前 8 KB 包含空字节），不支持文本对比或还原。");
+            }
+
+            var (decodedText, encodingName) = DecodeTextBytes(rawBytes);
+            return (resolved.RelativePath, decodedText, encodingName, rawBytes);
+        }
+
         private static bool DetermineIsEditable(FileInfo file, long sizeBytes, bool isBackup)
         {
             if (isBackup || sizeBytes > MaxFileSizeBytes)
@@ -734,7 +1275,6 @@ namespace Yi.Abp.Domain.Managers
                 }
             }
 
-            var prefix = baseName + ".";
             var parentRel = GetParentRelativePath(normalizedRelativePath);
             var backups = new List<ConfigBackupInfo>();
 
@@ -742,7 +1282,7 @@ namespace Yi.Abp.Domain.Managers
             {
                 foreach (var file in new DirectoryInfo(parentDir).EnumerateFiles("*.bak"))
                 {
-                    if (!file.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    if (!IsValidBackupForTarget(baseName, file.Name))
                     {
                         continue;
                     }

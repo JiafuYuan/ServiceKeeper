@@ -8,16 +8,25 @@ import {
   getConfigFile,
   saveConfigFile,
   validateConfigJson,
+  restoreConfigBackup,
   type ConfigDirectoryEntries,
   type ConfigEntryItem,
-  type ConfigFileDetail
+  type ConfigFileDetail,
+  type RestoreConfigBackupResult
 } from "@/api/keeper/config";
-import { restartManagedService } from "@/api/keeper/service";
+import {
+  restartManagedService,
+  type ServiceDeployMode
+} from "@/api/keeper/service";
+import ConfigDiffDialog from "./ConfigDiffDialog.vue";
 
 export interface ConfigDrawerServiceTarget {
   id: string;
   serviceName: string;
+  deployMode?: ServiceDeployMode;
   displayName?: string;
+  initialFilePath?: string;
+  autoDiffNew?: boolean;
 }
 
 const props = defineProps<{
@@ -52,6 +61,51 @@ const primaryFilePath = ref("");
 
 const validationError = ref("");
 const validationSuccess = ref("");
+const restoringBackup = ref(false);
+
+const diffDialogVisible = ref(false);
+const diffMode = ref<"new" | "backup">("new");
+const diffLeftPath = ref("");
+const diffRightPath = ref("");
+const diffTargetPath = ref("");
+const diffBackupPath = ref("");
+
+const isWebDirectory = computed(
+  () => props.service?.deployMode === "WebDirectory"
+);
+
+const siblingNewFilePath = computed(() => {
+  if (
+    !activeFile.value ||
+    activeFile.value.isBackupFile ||
+    isNewReferenceFile(activeFile.value.fileName) ||
+    !directoryData.value
+  ) {
+    return "";
+  }
+  const expected = `${activeFile.value.relativePath}.new`.toLowerCase();
+  const matched = directoryData.value.items.find(
+    item => !item.isDirectory && item.relativePath.toLowerCase() === expected
+  );
+  return matched?.relativePath || "";
+});
+
+const effectiveSelectedBackupPath = computed(() => {
+  if (activeFile.value?.isBackupFile) {
+    return activeFile.value.relativePath;
+  }
+  if (selectedBackupPath.value) {
+    return selectedBackupPath.value;
+  }
+  return activeFile.value?.backups?.[0]?.relativePath || "";
+});
+
+const effectivePrimaryTargetPath = computed(() => {
+  if (activeFile.value && !activeFile.value.isBackupFile) {
+    return activeFile.value.relativePath;
+  }
+  return primaryFilePath.value;
+});
 
 const isDirty = computed(
   () =>
@@ -105,10 +159,14 @@ async function loadEntries(subPath = "") {
   }
 }
 
-async function openFile(relativePath: string, isSwitchingBackup = false) {
+async function openFile(
+  relativePath: string,
+  isSwitchingBackup = false,
+  forceDiscardDirty = false
+) {
   if (!props.service) return;
 
-  if (isDirty.value) {
+  if (isDirty.value && !forceDiscardDirty) {
     try {
       await ElMessageBox.confirm(
         "当前文件存在未保存修改，切换文件将丢弃未保存内容，是否继续？",
@@ -172,6 +230,131 @@ function handleBackupSelect(val: string) {
     return;
   }
   void openFile(val, true);
+}
+
+function openDiffWithNew() {
+  if (!activeFile.value || !siblingNewFilePath.value) return;
+  diffMode.value = "new";
+  diffLeftPath.value = activeFile.value.relativePath;
+  diffRightPath.value = siblingNewFilePath.value;
+  diffTargetPath.value = activeFile.value.relativePath;
+  diffBackupPath.value = "";
+  diffDialogVisible.value = true;
+}
+
+function openDiffWithBackup(backupRelPath?: string) {
+  const target = effectivePrimaryTargetPath.value;
+  const bak = backupRelPath || effectiveSelectedBackupPath.value;
+  if (!target || !bak) {
+    message("请先选择一个历史 .bak 备份文件", { type: "warning" });
+    return;
+  }
+  diffMode.value = "backup";
+  diffLeftPath.value = bak;
+  diffRightPath.value = target;
+  diffTargetPath.value = target;
+  diffBackupPath.value = bak;
+  diffDialogVisible.value = true;
+}
+
+function handleApplyNewDraftFromDiff(newContent: string) {
+  if (!activeFile.value || activeFile.value.isReadOnly) return;
+  editorContent.value = newContent;
+  validationError.value = "";
+  validationSuccess.value =
+    "已将 .new 新版内容载入编辑草稿（尚未落盘），请检查无误后点击「保存配置」。";
+  message("已载入新版内容到编辑器草稿，确认后请点击保存", { type: "info" });
+}
+
+async function promptRestartAfterChange(
+  actionSummary: string,
+  serviceIsRunning: boolean,
+  suggestRestart: boolean
+) {
+  if (!props.service || isWebDirectory.value || !serviceIsRunning || !suggestRestart) {
+    message(actionSummary, { type: "success" });
+    return;
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      `${actionSummary}，是否立即重启服务「${props.service.serviceName}」使其生效？`,
+      "配置已更新",
+      {
+        confirmButtonText: "立即重启",
+        cancelButtonText: "稍后手动重启",
+        type: "success"
+      }
+    );
+
+    try {
+      const restartRes = await restartManagedService(props.service.id);
+      message(restartRes.data.message || "服务重启完成", {
+        type: restartRes.data.isSuccess ? "success" : "error"
+      });
+      emit("restarted", props.service.id);
+    } catch {
+      /* 重启错误已由全局拦截器提示 */
+    }
+  } catch {
+    /* 用户选择稍后手动重启 */
+  }
+}
+
+async function handleBackupRestored(result: RestoreConfigBackupResult) {
+  const bakNote = result.newBackupRelativePath
+    ? `，还原前已自动备份当前现网至 ${result.newBackupRelativePath}`
+    : "";
+
+  // 磁盘文件已还原，先同步清理脏标记并强制重载磁盘最新内容，避免误弹“未保存提醒”弹窗
+  originalContent.value = editorContent.value;
+  await loadEntries(currentSubPath.value);
+  await openFile(result.targetRelativePath, true, true);
+  selectedBackupPath.value = "";
+  validationError.value = "";
+  validationSuccess.value = `已从 ${result.restoredFromBackup} 还原 ${result.targetRelativePath}${bakNote}`;
+
+  await promptRestartAfterChange(
+    `已从历史备份还原配置${bakNote}`,
+    result.serviceIsRunning,
+    result.suggestRestart
+  );
+}
+
+async function handleQuickRestoreBackup() {
+  const target = effectivePrimaryTargetPath.value;
+  const bak = effectiveSelectedBackupPath.value;
+  if (!props.service || !target || !bak) {
+    message("请先选择要还原的历史 .bak 备份", { type: "warning" });
+    return;
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      `确定将「${target}」一键还原为备份「${bak}」吗？还原前系统会自动为当前现网配置生成新的时间戳 .bak 备份。`,
+      "确认一键还原备份",
+      {
+        confirmButtonText: "确认还原",
+        cancelButtonText: "取消",
+        type: "warning"
+      }
+    );
+  } catch {
+    return;
+  }
+
+  restoringBackup.value = true;
+  try {
+    const res = await restoreConfigBackup(props.service.id, {
+      targetRelativePath: target,
+      backupRelativePath: bak
+    });
+    await handleBackupRestored(res.data);
+  } catch (err: any) {
+    validationError.value = extractErrorMessage(err, "还原历史备份失败");
+  } finally {
+    restoringBackup.value = false;
+  }
 }
 
 async function handleValidateJson() {
@@ -309,8 +492,8 @@ function handleEditorKeydown(e: KeyboardEvent) {
 }
 
 watch(
-  () => [props.visible, props.service?.id] as const,
-  ([visible, svcId]) => {
+  () => [props.visible, props.service?.id, props.service?.initialFilePath] as const,
+  async ([visible, svcId, initialFilePath]) => {
     if (visible && svcId) {
       currentSubPath.value = "";
       directoryData.value = null;
@@ -322,7 +505,20 @@ watch(
       primaryFilePath.value = "";
       validationError.value = "";
       validationSuccess.value = "";
-      void loadEntries("");
+      diffDialogVisible.value = false;
+
+      if (initialFilePath) {
+        const normalized = initialFilePath.replace(/\\/g, "/").replace(/^\/+/, "");
+        const lastSlash = normalized.lastIndexOf("/");
+        const parentSub = lastSlash > 0 ? normalized.slice(0, lastSlash) : "";
+        await loadEntries(parentSub);
+        await openFile(normalized);
+        if (props.service?.autoDiffNew && siblingNewFilePath.value) {
+          openDiffWithNew();
+        }
+      } else {
+        await loadEntries("");
+      }
     }
   }
 );
@@ -528,7 +724,17 @@ watch(
             </div>
 
             <div class="flex flex-wrap items-center gap-2">
-              <!-- 历史 .bak 备份切换预览 -->
+              <!-- 同目录存在 .new 新版参考文件时高亮展示对比入口 -->
+              <el-button
+                v-if="siblingNewFilePath"
+                type="warning"
+                size="small"
+                @click="openDiffWithNew"
+              >
+                对比 .new 新版配置
+              </el-button>
+
+              <!-- 历史 .bak 备份切换预览 + Diff + 一键还原 -->
               <el-select
                 v-if="activeFile.backups.length > 0"
                 v-model="selectedBackupPath"
@@ -545,6 +751,27 @@ watch(
                   :value="bak.relativePath"
                 />
               </el-select>
+
+              <el-button
+                v-if="effectiveSelectedBackupPath && effectivePrimaryTargetPath"
+                size="small"
+                type="primary"
+                plain
+                @click="openDiffWithBackup()"
+              >
+                与当前对比 (Diff)
+              </el-button>
+
+              <el-button
+                v-if="effectiveSelectedBackupPath && effectivePrimaryTargetPath"
+                size="small"
+                type="warning"
+                plain
+                :loading="restoringBackup"
+                @click="handleQuickRestoreBackup"
+              >
+                一键还原此备份
+              </el-button>
 
               <el-button
                 v-if="activeFile.isBackupFile && primaryFilePath"
@@ -617,5 +844,19 @@ watch(
         </template>
       </div>
     </div>
+
+    <ConfigDiffDialog
+      v-if="service"
+      v-model:visible="diffDialogVisible"
+      :service-id="service.id"
+      :service-name="service.serviceName"
+      :mode="diffMode"
+      :left-relative-path="diffLeftPath"
+      :right-relative-path="diffRightPath"
+      :target-relative-path="diffTargetPath"
+      :backup-relative-path="diffBackupPath"
+      @apply-draft="handleApplyNewDraftFromDiff"
+      @restored="handleBackupRestored"
+    />
   </el-drawer>
 </template>

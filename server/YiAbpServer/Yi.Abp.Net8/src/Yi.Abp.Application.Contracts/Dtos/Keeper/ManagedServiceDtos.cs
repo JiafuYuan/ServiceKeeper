@@ -172,4 +172,76 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public string StandardError { get; set; } = string.Empty;
     }
+
+    /// <summary>
+    /// 自动识别的启动程序候选 DTO
+    /// </summary>
+    public class StartupProgramCandidateDto
+    {
+        public string Kind { get; set; } = string.Empty;
+
+        public string DisplayName { get; set; } = string.Empty;
+
+        public string RelativePath { get; set; } = string.Empty;
+
+        public string ExecutablePath { get; set; } = string.Empty;
+
+        public string Arguments { get; set; } = string.Empty;
+
+        public bool IsRecommended { get; set; }
+
+        public string Reason { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// 目录启动程序扫描结果 DTO
+    /// </summary>
+    public class StartupProgramDetectionDto
+    {
+        public string WorkDirectory { get; set; } = string.Empty;
+
+        public bool DirectoryExists { get; set; }
+
+        public bool IsTruncated { get; set; }
+
+        public int ScannedFileCount { get; set; }
+
+        public List<StartupProgramCandidateDto> Candidates { get; set; } = new();
+    }
+
+    /// <summary>
+    /// 上传压缩包一键建服预检结果 DTO
+    /// </summary>
+    public class BootstrapUploadedPackageDto
+    {
+        public string PackageToken { get; set; } = string.Empty;
+
+        public string FileName { get; set; } = string.Empty;
+
+        public long SizeBytes { get; set; }
+
+        public string Sha256 { get; set; } = string.Empty;
+
+        public int EntryCount { get; set; }
+
+        public List<string> TopLevelEntries { get; set; } = new();
+
+        public bool SuggestedStripTopLevel { get; set; }
+
+        public List<StartupProgramCandidateDto> Candidates { get; set; } = new();
+
+        public List<StartupProgramCandidateDto> CandidatesWhenStripped { get; set; } = new();
+    }
+
+    /// <summary>
+    /// 从预检压缩包一键解压并建服入参
+    /// </summary>
+    public class CreateServiceFromPackageInput : ManagedServiceCreateUpdateInput
+    {
+        [Required(ErrorMessage = "压缩包令牌 PackageToken 不能为空")]
+        [StringLength(64)]
+        public string PackageToken { get; set; } = string.Empty;
+
+        public bool StripTopLevelDirectory { get; set; }
+    }
 }

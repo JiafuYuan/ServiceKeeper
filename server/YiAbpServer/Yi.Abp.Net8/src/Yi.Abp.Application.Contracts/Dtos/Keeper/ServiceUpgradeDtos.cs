@@ -97,9 +97,11 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public DateTime StartedAt { get; set; }
 
-        public DateTime FinishedAt { get; set; }
+        public DateTime? FinishedAt { get; set; }
 
         public long DurationMs { get; set; }
+
+        public bool IsCompleted { get; set; }
 
         public bool IsSuccess { get; set; }
 
@@ -172,6 +174,66 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
     public class ServiceUpgradeLogDetailDto : ServiceUpgradeLogDto
     {
+        public List<UpgradeStepDto> Steps { get; set; } = new();
+
+        public List<SkippedPreserveFileDto> SkippedFiles { get; set; } = new();
+    }
+
+    public class UpgradeAsyncAcceptedDto
+    {
+        public Guid UpgradeLogId { get; set; }
+
+        public Guid ServiceId { get; set; }
+
+        public string ServiceName { get; set; } = string.Empty;
+
+        public UpgradeOperationTypeEnum OperationType { get; set; }
+
+        public UpgradeStatusEnum Status { get; set; } = UpgradeStatusEnum.Pending;
+
+        public DateTime StartedAt { get; set; }
+    }
+
+    public class UpgradeProgressDto
+    {
+        public Guid UpgradeLogId { get; set; }
+
+        public Guid ServiceId { get; set; }
+
+        public string ServiceName { get; set; } = string.Empty;
+
+        public ServiceDeployModeEnum DeployMode { get; set; } = ServiceDeployModeEnum.WindowsService;
+
+        public UpgradeOperationTypeEnum OperationType { get; set; }
+
+        public UpgradeStatusEnum Status { get; set; }
+
+        public bool IsTerminal { get; set; }
+
+        public int CurrentStageIndex { get; set; }
+
+        public int TotalStages { get; set; } = 6;
+
+        public int HealthCheckSeconds { get; set; }
+
+        public int? HealthCheckRemainingSeconds { get; set; }
+
+        public string? BackupPath { get; set; }
+
+        public bool AutoRolledBack { get; set; }
+
+        public string? ErrorMessage { get; set; }
+
+        public long DurationMs { get; set; }
+
+        public DateTime StartedAt { get; set; }
+
+        public DateTime? FinishedAt { get; set; }
+
+        public string? TargetVersion { get; set; }
+
+        public string? PackageFileName { get; set; }
+
         public List<UpgradeStepDto> Steps { get; set; } = new();
 
         public List<SkippedPreserveFileDto> SkippedFiles { get; set; } = new();

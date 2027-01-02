@@ -1,3 +1,5 @@
+using Volo.Abp;
+
 namespace Yi.Abp.Domain.Managers
 {
     /// <summary>
@@ -22,6 +24,46 @@ namespace Yi.Abp.Domain.Managers
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// 沿盘符/UNC 根路径逐级向下检测每个已存在的祖先目录与目标目录自身，
+        /// 任一节点包含 NTFS ReparsePoint/Junction/符号链接即立即拒绝。
+        /// </summary>
+        public static void EnsureNoReparsePointOnTargetOrAncestors(string fullPath)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath))
+            {
+                return;
+            }
+
+            var root = Path.GetPathRoot(fullPath);
+            if (string.IsNullOrEmpty(root))
+            {
+                return;
+            }
+
+            var relative = Path.GetRelativePath(root, fullPath);
+            if (relative == ".")
+            {
+                return;
+            }
+
+            var current = root;
+            foreach (var segment in relative.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, segment);
+                if (!Directory.Exists(current) && !File.Exists(current))
+                {
+                    break;
+                }
+
+                if (IsReparsePoint(current))
+                {
+                    throw new UserFriendlyException(
+                        $"安全拦截：工作目录路径包含符号链接或目录联接（{current}），已拒绝操作。");
+                }
             }
         }
 

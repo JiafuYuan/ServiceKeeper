@@ -33,6 +33,8 @@ namespace Yi.Abp.Domain.Managers
         public bool SuggestedStripTopLevel { get; set; }
 
         public bool StripTopLevelApplied { get; set; }
+
+        public List<string> FileRelativePaths { get; set; } = new();
     }
 
     /// <summary>
@@ -143,6 +145,7 @@ namespace Yi.Abp.Domain.Managers
                     TopLevelEntries = validation.TopLevelEntries,
                     SuggestedStripTopLevel = validation.SuggestedStripTopLevel,
                     StripTopLevelApplied = validation.StripTopLevelApplied,
+                    FileRelativePaths = validation.FileRelativePaths,
                     StagingDirectory = normalizedStaging,
                     ExtractedFileRelativePaths = extractedFiles
                 };
@@ -456,7 +459,8 @@ namespace Yi.Abp.Domain.Managers
                     ActualExtractedBytes = actualExtractedBytes,
                     TopLevelEntries = sortedTopLevel,
                     SuggestedStripTopLevel = suggestedStrip,
-                    StripTopLevelApplied = shouldStrip
+                    StripTopLevelApplied = shouldStrip,
+                    FileRelativePaths = extractedFiles
                 };
 
                 return (validationResult, extractedFiles);

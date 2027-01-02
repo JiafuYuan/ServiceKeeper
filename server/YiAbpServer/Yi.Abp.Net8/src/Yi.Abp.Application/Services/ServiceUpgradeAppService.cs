@@ -9,6 +9,7 @@ using SqlSugar;
 using Volo.Abp;
 using Volo.Abp.Application.Dtos;
 using Volo.Abp.Application.Services;
+using Volo.Abp.Guids;
 using Volo.Abp.Uow;
 using Volo.Abp.Users;
 using Yi.Abp.Application.Contracts.Dtos.Keeper;
@@ -37,6 +38,11 @@ namespace Yi.Abp.Application.Services
             PropertyNameCaseInsensitive = true
         };
 
+        private static readonly JsonSerializerOptions WriteJsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        };
+
         private readonly ISqlSugarRepository<ManagedServiceEntity, Guid> _serviceRepository;
         private readonly ISqlSugarRepository<ServiceUpgradeLogEntity, Guid> _upgradeLogRepository;
         private readonly IPackageValidator _packageValidator;
@@ -46,6 +52,9 @@ namespace Yi.Abp.Application.Services
         private readonly ICurrentUser _currentUser;
         private readonly ServiceKeeperOptions _options;
         private readonly IUnitOfWorkManager? _unitOfWorkManager;
+        private readonly IServiceUpgradeLockRegistry _lockRegistry;
+        private readonly IUpgradeBackgroundRunner? _backgroundRunner;
+        private readonly IGuidGenerator _guidGenerator;
         private readonly Func<DateTime> _utcClock;
 
         [ActivatorUtilitiesConstructor]
@@ -58,7 +67,10 @@ namespace Yi.Abp.Application.Services
             IPathGuard pathGuard,
             ICurrentUser currentUser,
             IOptions<ServiceKeeperOptions> options,
-            IUnitOfWorkManager unitOfWorkManager)
+            IUnitOfWorkManager unitOfWorkManager,
+            IServiceUpgradeLockRegistry lockRegistry,
+            IUpgradeBackgroundRunner backgroundRunner,
+            IGuidGenerator guidGenerator)
             : this(
                 serviceRepository,
                 upgradeLogRepository,
@@ -69,7 +81,10 @@ namespace Yi.Abp.Application.Services
                 currentUser,
                 options,
                 unitOfWorkManager,
-                utcClock: null)
+                utcClock: null,
+                lockRegistry: lockRegistry,
+                backgroundRunner: backgroundRunner,
+                guidGenerator: guidGenerator)
         {
         }
 
@@ -83,7 +98,10 @@ namespace Yi.Abp.Application.Services
             ICurrentUser currentUser,
             IOptions<ServiceKeeperOptions> options,
             IUnitOfWorkManager? unitOfWorkManager = null,
-            Func<DateTime>? utcClock = null)
+            Func<DateTime>? utcClock = null,
+            IServiceUpgradeLockRegistry? lockRegistry = null,
+            IUpgradeBackgroundRunner? backgroundRunner = null,
+            IGuidGenerator? guidGenerator = null)
         {
             _serviceRepository = serviceRepository;
             _upgradeLogRepository = upgradeLogRepository;
@@ -95,6 +113,9 @@ namespace Yi.Abp.Application.Services
             _options = options.Value;
             _unitOfWorkManager = unitOfWorkManager;
             _utcClock = utcClock ?? (() => DateTime.UtcNow);
+            _lockRegistry = lockRegistry ?? new ServiceUpgradeLockRegistry();
+            _backgroundRunner = backgroundRunner;
+            _guidGenerator = guidGenerator ?? SimpleFallbackGuidGenerator.Instance;
         }
 
         [HttpPost("{serviceId:guid}/upload-package")]
@@ -235,6 +256,125 @@ namespace Yi.Abp.Application.Services
             return MapToDetailDto(log);
         }
 
+        [HttpPost("{serviceId:guid}/execute-async")]
+        [Permission(ServiceKeeperPermissions.UpgradeExecute)]
+        [UnitOfWork(IsDisabled = true)]
+        public async Task<UpgradeAsyncAcceptedDto> ExecuteAsyncAsync(
+            [FromRoute] Guid serviceId,
+            [FromBody] ExecuteUpgradeInput input)
+        {
+            if (input == null)
+            {
+                throw new UserFriendlyException("升级请求参数不能为空。");
+            }
+
+            if (_backgroundRunner == null)
+            {
+                throw new UserFriendlyException("异步升级后台执行器未就绪，请检查服务配置。");
+            }
+
+            NssmExecutor.ValidateNoControlChars(input.TargetVersion, "目标版本号");
+
+            var packagesRoot = Path.TrimEndingDirectorySeparator(_options.ResolvePackagesRootDir());
+            CleanupExpiredUploadsBestEffort(packagesRoot);
+
+            var service = await GetRequiredServiceInShortUowAsync(serviceId);
+            NssmExecutor.ValidateServiceName(service.ServiceName);
+            _ = _pathGuard.ValidateRootDirectory(service.WorkDirectory);
+            var (resolvedPackagePath, displayFileName, isUploadedPackage) = ResolveControlledPackagePath(serviceId, input);
+
+            // 立即非阻塞获取服务级互斥锁，冲突时即时拒绝，绝不创建冗余 Pending 日志
+            if (!_lockRegistry.TryAcquire(service.Id))
+            {
+                throw new UserFriendlyException(
+                    $"服务 \"{service.ServiceName}\" 正在执行升级或回滚任务，请等待当前操作完成后再试。");
+            }
+
+            var logId = _guidGenerator.Create();
+            var startedAt = DateTime.Now;
+            var operatorName = ResolveOperatorName();
+            var operatorId = _currentUser.Id;
+            var logInserted = false;
+
+            try
+            {
+                var initialSteps = new List<UpgradeStepRecord>
+                {
+                    new()
+                    {
+                        StepName = "任务已受理",
+                        Stage = UpgradeStatusEnum.Pending.ToString(),
+                        StartedAt = startedAt,
+                        FinishedAt = startedAt,
+                        IsSuccess = true,
+                        Message = "异步升级任务已受理，正在启动后台执行。"
+                    }
+                };
+
+                var initialLog = new ServiceUpgradeLogEntity(logId)
+                {
+                    ServiceId = service.Id,
+                    ServiceName = service.ServiceName,
+                    OperationType = UpgradeOperationTypeEnum.Upgrade,
+                    PackageFileName = displayFileName,
+                    TargetVersion = string.IsNullOrWhiteSpace(input.TargetVersion) ? null : input.TargetVersion.Trim(),
+                    Status = UpgradeStatusEnum.Pending,
+                    StepsLogJson = JsonSerializer.Serialize(initialSteps, WriteJsonOptions),
+                    SkippedFilesJson = "[]",
+                    AutoRolledBack = false,
+                    StartedAt = startedAt,
+                    OperatorName = operatorName,
+                    CreatorId = operatorId,
+                    CreationTime = startedAt
+                };
+
+                await InsertUpgradeLogInShortUowAsync(initialLog);
+                logInserted = true;
+
+                _backgroundRunner.EnqueueUpgrade(new AsyncUpgradeWorkItem
+                {
+                    UpgradeLogId = logId,
+                    IsUploadedPackage = isUploadedPackage,
+                    PackagesRoot = packagesRoot,
+                    Request = new UpgradeExecutionRequest
+                    {
+                        Service = service,
+                        PackageZipPath = resolvedPackagePath,
+                        OriginalPackageFileName = displayFileName,
+                        TargetVersion = input.TargetVersion,
+                        StripTopLevelDirectory = input.StripTopLevelDirectory,
+                        AutoRollbackOnFailOverride = input.AutoRollbackOnFail,
+                        IncrementalOverlay = input.IncrementalOverlay,
+                        OperatorName = operatorName,
+                        OperatorId = operatorId,
+                        ExistingLogId = logId,
+                        LockAlreadyAcquired = true,
+                        InitialSteps = initialSteps
+                    }
+                });
+
+                return new UpgradeAsyncAcceptedDto
+                {
+                    UpgradeLogId = logId,
+                    ServiceId = service.Id,
+                    ServiceName = service.ServiceName,
+                    OperationType = UpgradeOperationTypeEnum.Upgrade,
+                    Status = UpgradeStatusEnum.Pending,
+                    StartedAt = startedAt
+                };
+            }
+            catch (Exception ex)
+            {
+                if (logInserted)
+                {
+                    await TryMarkLogFailedInShortUowAsync(logId, ex.Message, operatorId);
+                }
+
+                _lockRegistry.Release(service.Id);
+                throw;
+            }
+        }
+
         [HttpGet("{serviceId:guid}/backups")]
         [Permission(ServiceKeeperPermissions.UpgradeList)]
         public async Task<List<ServiceBackupItemDto>> GetBackupsAsync([FromRoute] Guid serviceId)
@@ -282,6 +422,120 @@ namespace Yi.Abp.Application.Services
             return MapToDetailDto(log);
         }
 
+        [HttpPost("{serviceId:guid}/rollback-async")]
+        [Permission(ServiceKeeperPermissions.UpgradeRollback)]
+        [UnitOfWork(IsDisabled = true)]
+        public async Task<UpgradeAsyncAcceptedDto> RollbackAsyncAsync(
+            [FromRoute] Guid serviceId,
+            [FromBody] ExecuteRollbackInput input)
+        {
+            if (input == null || string.IsNullOrWhiteSpace(input.BackupId))
+            {
+                throw new UserFriendlyException("请指定要回滚的历史备份标识 BackupId。");
+            }
+
+            if (_backgroundRunner == null)
+            {
+                throw new UserFriendlyException("异步回滚后台执行器未就绪，请检查服务配置。");
+            }
+
+            var service = await GetRequiredServiceInShortUowAsync(serviceId);
+            NssmExecutor.ValidateServiceName(service.ServiceName);
+            _ = _pathGuard.ValidateRootDirectory(service.WorkDirectory);
+
+            var trimmedBackupId = input.BackupId.Trim();
+            var verifiedBackup = await _backupManager.VerifyAndGetBackupArchiveAsync(
+                service.ServiceName,
+                trimmedBackupId);
+
+            if (!_lockRegistry.TryAcquire(service.Id))
+            {
+                throw new UserFriendlyException(
+                    $"服务 \"{service.ServiceName}\" 正在执行升级或回滚任务，请等待当前操作完成后再试。");
+            }
+
+            var logId = _guidGenerator.Create();
+            var startedAt = DateTime.Now;
+            var operatorName = ResolveOperatorName();
+            var operatorId = _currentUser.Id;
+            var logInserted = false;
+
+            try
+            {
+                var initialSteps = new List<UpgradeStepRecord>
+                {
+                    new()
+                    {
+                        StepName = "任务已受理",
+                        Stage = UpgradeStatusEnum.Pending.ToString(),
+                        StartedAt = startedAt,
+                        FinishedAt = startedAt,
+                        IsSuccess = true,
+                        Message = $"异步回滚任务已受理（目标备份：{trimmedBackupId}），正在启动后台执行。"
+                    }
+                };
+
+                var initialLog = new ServiceUpgradeLogEntity(logId)
+                {
+                    ServiceId = service.Id,
+                    ServiceName = service.ServiceName,
+                    OperationType = UpgradeOperationTypeEnum.Rollback,
+                    PackageFileName = ServiceBackupManager.BackupArchiveFileName,
+                    PackageSizeBytes = verifiedBackup.ArchiveSizeBytes,
+                    PackageSha256 = verifiedBackup.ArchiveSha256,
+                    TargetVersion = verifiedBackup.Manifest?.Version,
+                    BackupPath = verifiedBackup.RelativeBackupPath,
+                    Status = UpgradeStatusEnum.Pending,
+                    StepsLogJson = JsonSerializer.Serialize(initialSteps, WriteJsonOptions),
+                    SkippedFilesJson = "[]",
+                    AutoRolledBack = false,
+                    StartedAt = startedAt,
+                    OperatorName = operatorName,
+                    CreatorId = operatorId,
+                    CreationTime = startedAt
+                };
+
+                await InsertUpgradeLogInShortUowAsync(initialLog);
+                logInserted = true;
+
+                _backgroundRunner.EnqueueRollback(new AsyncRollbackWorkItem
+                {
+                    UpgradeLogId = logId,
+                    Request = new RollbackExecutionRequest
+                    {
+                        Service = service,
+                        BackupId = trimmedBackupId,
+                        RestorePreservedFiles = input.RestorePreservedFiles,
+                        OperatorName = operatorName,
+                        OperatorId = operatorId,
+                        ExistingLogId = logId,
+                        LockAlreadyAcquired = true,
+                        InitialSteps = initialSteps
+                    }
+                });
+
+                return new UpgradeAsyncAcceptedDto
+                {
+                    UpgradeLogId = logId,
+                    ServiceId = service.Id,
+                    ServiceName = service.ServiceName,
+                    OperationType = UpgradeOperationTypeEnum.Rollback,
+                    Status = UpgradeStatusEnum.Pending,
+                    StartedAt = startedAt
+                };
+            }
+            catch (Exception ex)
+            {
+                if (logInserted)
+                {
+                    await TryMarkLogFailedInShortUowAsync(logId, ex.Message, operatorId);
+                }
+
+                _lockRegistry.Release(service.Id);
+                throw;
+            }
+        }
+
         [HttpGet("logs")]
         [Permission(ServiceKeeperPermissions.UpgradeList)]
         public async Task<PagedResultDto<ServiceUpgradeLogDto>> GetLogsAsync(
@@ -321,6 +575,78 @@ namespace Yi.Abp.Application.Services
             }
 
             return MapToDetailDto(entity);
+        }
+
+        [HttpGet("logs/{id:guid}/progress")]
+        [Permission(ServiceKeeperPermissions.UpgradeList)]
+        public async Task<UpgradeProgressDto> GetLogProgressAsync([FromRoute] Guid id)
+        {
+            var entity = await _upgradeLogRepository.GetFirstAsync(x => x.Id == id);
+            if (entity == null)
+            {
+                throw new UserFriendlyException("未找到指定的升级/回滚日志记录。");
+            }
+
+            var service = await _serviceRepository.GetFirstAsync(x => x.Id == entity.ServiceId);
+            var healthCheckSeconds = service == null
+                ? _options.DefaultHealthCheckSeconds
+                : (service.DeployMode == ServiceDeployModeEnum.WebDirectory ? 0 : Math.Max(0, service.HealthCheckSeconds));
+
+            var steps = DeserializeSteps(entity.StepsLogJson);
+            var skippedFiles = DeserializeSkippedFiles(entity.SkippedFilesJson);
+            var isTerminal = entity.Status is UpgradeStatusEnum.Succeeded
+                or UpgradeStatusEnum.Failed
+                or UpgradeStatusEnum.RolledBack;
+
+            int? healthRemaining = null;
+            if (entity.Status == UpgradeStatusEnum.HealthChecking && healthCheckSeconds > 0)
+            {
+                var healthStep = steps.LastOrDefault(s =>
+                    string.Equals(s.Stage, nameof(UpgradeStatusEnum.HealthChecking), StringComparison.OrdinalIgnoreCase));
+                if (healthStep != null)
+                {
+                    var elapsedSeconds = (DateTime.Now - healthStep.StartedAt).TotalSeconds;
+                    healthRemaining = Math.Max(0, (int)Math.Ceiling(healthCheckSeconds - elapsedSeconds));
+                }
+                else
+                {
+                    healthRemaining = healthCheckSeconds;
+                }
+            }
+
+            var durationMs = isTerminal
+                ? entity.DurationMs
+                : Math.Max(0L, (long)(DateTime.Now - entity.StartedAt).TotalMilliseconds);
+
+            return new UpgradeProgressDto
+            {
+                UpgradeLogId = entity.Id,
+                ServiceId = entity.ServiceId,
+                ServiceName = entity.ServiceName,
+                DeployMode = service?.DeployMode ?? ServiceDeployModeEnum.WindowsService,
+                OperationType = entity.OperationType,
+                Status = entity.Status,
+                IsTerminal = isTerminal,
+                CurrentStageIndex = ResolveCurrentStageIndex(entity.Status, steps),
+                TotalStages = 6,
+                HealthCheckSeconds = healthCheckSeconds,
+                HealthCheckRemainingSeconds = healthRemaining,
+                BackupPath = entity.BackupPath,
+                AutoRolledBack = entity.AutoRolledBack,
+                ErrorMessage = entity.ErrorMessage,
+                DurationMs = durationMs,
+                StartedAt = entity.StartedAt,
+                FinishedAt = entity.FinishedAt,
+                TargetVersion = entity.TargetVersion,
+                PackageFileName = entity.PackageFileName,
+                Steps = MapStepsToDto(steps),
+                SkippedFiles = skippedFiles.Select(f => new SkippedPreserveFileDto
+                {
+                    RelativePath = f.RelativePath,
+                    Action = f.Action,
+                    NewFileRelativePath = f.NewFileRelativePath
+                }).ToList()
+            };
         }
 
         private (string FullPath, string DisplayFileName, bool IsUploadedPackage) ResolveControlledPackagePath(
@@ -378,10 +704,11 @@ namespace Yi.Abp.Application.Services
                 }
 
                 if (string.Equals(segments[0], "uploads", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(segments[0], "staging", StringComparison.OrdinalIgnoreCase))
+                    string.Equals(segments[0], "staging", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(segments[0], "bootstrap", StringComparison.OrdinalIgnoreCase))
                 {
                     throw new UserFriendlyException(
-                        "安全拦截：不允许通过 PackageRelativePath 访问受控内部目录（uploads / staging），请使用上传接口返回的 PackageToken。");
+                        "安全拦截：不允许通过 PackageRelativePath 访问受控内部目录（uploads / staging / bootstrap），请使用上传接口返回的 PackageToken。");
                 }
 
                 if (!Directory.Exists(packagesRoot))
@@ -593,16 +920,7 @@ namespace Yi.Abp.Application.Services
                 FinishedAt = entity.FinishedAt,
                 DurationMs = entity.DurationMs,
                 OperatorName = entity.OperatorName,
-                Steps = steps.Select(s => new UpgradeStepDto
-                {
-                    StepName = s.StepName,
-                    Stage = s.Stage,
-                    StartedAt = s.StartedAt,
-                    FinishedAt = s.FinishedAt,
-                    DurationMs = Math.Max(0L, (long)(s.FinishedAt - s.StartedAt).TotalMilliseconds),
-                    IsSuccess = s.IsSuccess,
-                    Message = s.Message
-                }).ToList(),
+                Steps = MapStepsToDto(steps),
                 SkippedFiles = skippedFiles.Select(f => new SkippedPreserveFileDto
                 {
                     RelativePath = f.RelativePath,
@@ -610,6 +928,121 @@ namespace Yi.Abp.Application.Services
                     NewFileRelativePath = f.NewFileRelativePath
                 }).ToList()
             };
+        }
+
+        private static List<UpgradeStepDto> MapStepsToDto(List<UpgradeStepRecord> steps)
+        {
+            var now = DateTime.Now;
+            return steps.Select(s => new UpgradeStepDto
+            {
+                StepName = s.StepName,
+                Stage = s.Stage,
+                StartedAt = s.StartedAt,
+                FinishedAt = s.FinishedAt,
+                DurationMs = s.FinishedAt.HasValue
+                    ? Math.Max(0L, (long)(s.FinishedAt.Value - s.StartedAt).TotalMilliseconds)
+                    : Math.Max(0L, (long)(now - s.StartedAt).TotalMilliseconds),
+                IsCompleted = s.FinishedAt.HasValue,
+                IsSuccess = s.IsSuccess,
+                Message = s.Message
+            }).ToList();
+        }
+
+        private static int ResolveCurrentStageIndex(UpgradeStatusEnum status, List<UpgradeStepRecord> steps)
+        {
+            return status switch
+            {
+                UpgradeStatusEnum.Pending => 0,
+                UpgradeStatusEnum.Stopping => 1,
+                UpgradeStatusEnum.BackingUp => 2,
+                UpgradeStatusEnum.Deploying => 3,
+                UpgradeStatusEnum.Starting => 4,
+                UpgradeStatusEnum.HealthChecking => 5,
+                UpgradeStatusEnum.Succeeded => 5,
+                _ => ResolveLastReachedStageIndex(steps)
+            };
+        }
+
+        private static int ResolveLastReachedStageIndex(List<UpgradeStepRecord> steps)
+        {
+            var maxIdx = 0;
+            foreach (var step in steps)
+            {
+                var idx = step.Stage switch
+                {
+                    nameof(UpgradeStatusEnum.Pending) => 0,
+                    nameof(UpgradeStatusEnum.Stopping) => 1,
+                    nameof(UpgradeStatusEnum.BackingUp) => 2,
+                    nameof(UpgradeStatusEnum.Deploying) => 3,
+                    nameof(UpgradeStatusEnum.Starting) => 4,
+                    nameof(UpgradeStatusEnum.HealthChecking) => 5,
+                    _ => -1
+                };
+                if (idx > maxIdx)
+                {
+                    maxIdx = idx;
+                }
+            }
+
+            return maxIdx;
+        }
+
+        private async Task InsertUpgradeLogInShortUowAsync(ServiceUpgradeLogEntity log)
+        {
+            if (_unitOfWorkManager == null)
+            {
+                await _upgradeLogRepository.InsertAsync(log);
+                return;
+            }
+
+            using var uow = _unitOfWorkManager.Begin(
+                new AbpUnitOfWorkOptions { IsTransactional = false },
+                requiresNew: true);
+            await _upgradeLogRepository.InsertAsync(log);
+            await uow.CompleteAsync(CancellationToken.None);
+        }
+
+        private async Task TryMarkLogFailedInShortUowAsync(Guid logId, string errorMessage, Guid? operatorId)
+        {
+            try
+            {
+                var now = DateTime.Now;
+                async Task UpdateAsync()
+                {
+                    var db = await _upgradeLogRepository.GetDbContextAsync();
+                    await db.Updateable<ServiceUpgradeLogEntity>()
+                        .SetColumns(x => x.Status == UpgradeStatusEnum.Failed)
+                        .SetColumns(x => x.ErrorMessage == errorMessage)
+                        .SetColumns(x => x.FinishedAt == now)
+                        .SetColumns(x => x.LastModificationTime == now)
+                        .SetColumns(x => x.LastModifierId == operatorId)
+                        .Where(x => x.Id == logId)
+                        .ExecuteCommandAsync();
+                }
+
+                if (_unitOfWorkManager == null)
+                {
+                    await UpdateAsync();
+                    return;
+                }
+
+                using var uow = _unitOfWorkManager.Begin(
+                    new AbpUnitOfWorkOptions { IsTransactional = false },
+                    requiresNew: true);
+                await UpdateAsync();
+                await uow.CompleteAsync(CancellationToken.None);
+            }
+            catch
+            {
+                // 保留原始入队异常
+            }
+        }
+
+        private sealed class SimpleFallbackGuidGenerator : IGuidGenerator
+        {
+            public static readonly SimpleFallbackGuidGenerator Instance = new();
+
+            public Guid Create() => Guid.NewGuid();
         }
 
         private static List<UpgradeStepRecord> DeserializeSteps(string? json)

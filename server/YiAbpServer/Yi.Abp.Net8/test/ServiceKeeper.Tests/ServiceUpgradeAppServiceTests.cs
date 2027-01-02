@@ -238,7 +238,11 @@ public class ServiceUpgradeAppServiceTests : IDisposable
     [InlineData("./uploads/abc/pkg.zip")]
     [InlineData("staging/token/pkg.zip")]
     [InlineData(@"STAGING\token\pkg.zip")]
-    public async Task ExecuteAsync_PackageRelativePath_RejectsUploadsAndStagingPrefix(string forbiddenRelativePath)
+    [InlineData("bootstrap/xxx.zip")]
+    [InlineData("BOOTSTRAP/xxx.zip")]
+    [InlineData(@"bootstrap\xxx.zip")]
+    [InlineData("./bootstrap/xxx.zip")]
+    public async Task ExecuteAsync_PackageRelativePath_RejectsUploadsStagingAndBootstrapPrefix(string forbiddenRelativePath)
     {
         await File.WriteAllTextAsync(Path.Combine(_workDir, "App.exe"), "v1");
         var service = await SeedServiceAsync("PrefixGuardSvc");
@@ -250,7 +254,7 @@ public class ServiceUpgradeAppServiceTests : IDisposable
                 PackageRelativePath = forbiddenRelativePath
             }));
 
-        Assert.Contains("uploads / staging", ex.Message);
+        Assert.Contains("uploads / staging / bootstrap", ex.Message);
     }
 
     [Fact]

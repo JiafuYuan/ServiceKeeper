@@ -154,4 +154,62 @@ namespace Yi.Abp.Application.Contracts.Dtos.Keeper
 
         public List<HostFsEntryDto> Items { get; set; } = new();
     }
+
+    public class ConfigDiffLineDto
+    {
+        public string Type { get; set; } = "Unchanged";
+
+        public int? LeftLineNumber { get; set; }
+
+        public int? RightLineNumber { get; set; }
+
+        public string Text { get; set; } = string.Empty;
+    }
+
+    public class ConfigDiffDto
+    {
+        public string LeftRelativePath { get; set; } = string.Empty;
+
+        public string RightRelativePath { get; set; } = string.Empty;
+
+        public string LeftContent { get; set; } = string.Empty;
+
+        public string RightContent { get; set; } = string.Empty;
+
+        public string LeftEncoding { get; set; } = "UTF-8";
+
+        public string RightEncoding { get; set; } = "UTF-8";
+
+        public int AddedLineCount { get; set; }
+
+        public int RemovedLineCount { get; set; }
+
+        public bool IsFallbackDiff { get; set; }
+
+        public List<ConfigDiffLineDto> Lines { get; set; } = new();
+    }
+
+    public class RestoreConfigBackupInput
+    {
+        [Required(ErrorMessage = "目标配置文件相对路径不能为空")]
+        public string TargetRelativePath { get; set; } = string.Empty;
+
+        [Required(ErrorMessage = "备份文件相对路径不能为空")]
+        public string BackupRelativePath { get; set; } = string.Empty;
+    }
+
+    public class RestoreConfigBackupResultDto
+    {
+        public string TargetRelativePath { get; set; } = string.Empty;
+
+        public string RestoredFromBackup { get; set; } = string.Empty;
+
+        public string? NewBackupRelativePath { get; set; }
+
+        public DateTime SavedAt { get; set; }
+
+        public bool ServiceIsRunning { get; set; }
+
+        public bool SuggestRestart { get; set; }
+    }
 }
